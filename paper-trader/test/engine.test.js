@@ -289,11 +289,12 @@ test('a pending buy is not replaced by a later candidate', async () => {
   h.engine.state.config.maxPositions = 3;
   h.engine.market.newPools = async () => ['A', 'B'].map((id) => goodPool(h.now, { pool: id, mint: `M${id}`, symbol: id }));
   h.engine.market.pools = h.engine.market.newPools;
-  h.engine.market.quotes = async (pools) => pools.map((pool) => quoteAt(1, 40000, pool));
+  h.engine.market.quotes = async (pools) => pools.map((pool) => quoteAt(1, 40000 + (h.now - T0) / 1000, pool));
   let s = await h.step();
   const first = s.order.pool;
-  s = await h.step(4);
-  assert.equal(s.order.pool, first);
+  assert.equal(s.log.filter((l) => l.text.startsWith('核准買入')).length, 1);
+  s = await h.step();
+  assert.deepEqual(s.positions.map((p) => p.pool), [first]);
   s = await h.step(10);
   assert.deepEqual(s.positions.map((p) => p.pool).sort(), ['A', 'B']);
   assertBalanced(s);

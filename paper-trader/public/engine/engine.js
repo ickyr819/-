@@ -29,6 +29,12 @@ const quoteKey = (q) => `${q.priceUsd}|${q.baseReserve}|${q.quoteReserve}`;
 
 const signed = (n) => `${n >= 0 ? '+' : '-'}$${Math.abs(n).toFixed(2)}`;
 
+function describeFailure(err) {
+  if (err?.status === 429) return '請求過多，稍後重試';
+  if (err?.status) return `伺服器錯誤 ${err.status}，稍後重試`;
+  return '連線失敗或請求過多，稍後重試';
+}
+
 export function freshState(config, now) {
   const zero = () => Object.fromEntries(AGENTS.map((a) => [a.id, 0]));
   return {
@@ -156,8 +162,10 @@ export class Engine {
     } catch (err) {
       health.ok = false;
       health.fails += 1;
-      health.error = err?.status === 429 ? '請求過多，稍後重試' : String(err?.message ?? err).slice(0, 120);
-      const backoff = err?.status === 429 ? 60_000 : Math.min(60_000, 5_000 * 2 ** (health.fails - 1));
+      health.error = describeFailure(err);
+      // GeckoTerminal's 429 has no CORS headers, so a browser reports it as a network failure.
+      const throttled = err?.status === 429 || (source === 'gecko' && !err?.status);
+      const backoff = throttled ? 30_000 * Math.min(2, health.fails) : Math.min(60_000, 5_000 * 2 ** (health.fails - 1));
       health.retryAt = this.clock() + backoff;
       return undefined;
     }

@@ -299,3 +299,20 @@ test('a pending buy is not replaced by a later candidate', async () => {
   assert.deepEqual(s.positions.map((p) => p.pool).sort(), ['A', 'B']);
   assertBalanced(s);
 });
+
+test('a GeckoTerminal failure without a status backs off like a rate limit', async () => {
+  const h = harness();
+  let calls = 0;
+  const fail = async () => {
+    calls += 1;
+    throw new SourceError('gecko', 0, 'TypeError');
+  };
+  await h.engine.request('gecko', fail);
+  h.now += 20000;
+  await h.engine.request('gecko', fail);
+  assert.equal(calls, 1);
+  assert.match(h.engine.state.health.gecko.error, /請求過多/);
+  h.now += 11000;
+  await h.engine.request('gecko', fail);
+  assert.equal(calls, 2);
+});

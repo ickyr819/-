@@ -1,0 +1,528 @@
+import { AGENTS, exit, hype, risk, rug, scout, scoutIntake, whale } from './agents.js';
+import { depthUsd, simulateBuy, simulateSell } from './amm.js';
+import { DEFAULT_CONFIG, sanitizeConfig } from './config.js';
+
+export const STATE_VERSION = 1;
+
+const DISCOVER_MS = 60_000;
+const EVALUATE_MS = 30_000;
+const EQUITY_MS = 30_000;
+const PAGES_PER_SCAN = 3;
+const BATCH = 30;
+const MAX_WATCH = 90;
+const MAX_REPORTS_PER_ROUND = 4;
+const REPORT_TTL_MS = 5 * 60_000;
+const ORDER_TTL_MS = 60_000;
+// DexScreener caches quotes for about 30 s, so an unchanged quote is a repeat until this has passed.
+const QUOTE_CACHE_MS = 40_000;
+const MAX_FILL_DRIFT = 0.1;
+const GAP_MS = 120_000;
+const WRITE_OFF_MS = 10 * 60_000;
+const MAX_LOG = 300;
+const MAX_TRADES = 1000;
+const MAX_EQUITY_POINTS = 2000;
+const MAX_SEEN = 6000;
+
+const FUNNEL = ['scout', 'hype', 'rug', 'whale', 'risk'];
+
+const quoteKey = (q) => `${q.priceUsd}|${q.baseReserve}|${q.quoteReserve}`;
+
+const signed = (n) => `${n >= 0 ? '+' : '-'}$${Math.abs(n).toFixed(2)}`;
+
+function describeFailure(err) {
+  if (err?.status === 429) return '請求過多，稍後重試';
+  if (err?.status) return `伺服器錯誤 ${err.status}，稍後重試`;
+  return '連線失敗或請求過多，稍後重試';
+}
+
+export function freshState(config, now) {
+  const zero = () => Object.fromEntries(AGENTS.map((a) => [a.id, 0]));
+  return {
+    version: STATE_VERSION,
+    config,
+    running: false,
+    startedAt: now,
+    lastStepAt: 0,
+    lastDiscoverAt: 0,
+    scanPage: 0,
+    lastEvaluateAt: 0,
+    startingCash: config.startingCashUsd,
+    cash: config.startingCashUsd,
+    equity: config.startingCashUsd,
+    peakEquity: config.startingCashUsd,
+    maxDrawdownPct: 0,
+    equityCurve: [{ t: now, v: config.startingCashUsd }],
+    day: { key: '', startEquity: config.startingCashUsd },
+    lastLossAt: 0,
+    order: null,
+    positions: [],
+    trades: [],
+    traded: [],
+    watch: {},
+    seen: [],
+    stats: { scanned: 0, watched: 0, passed: zero(), dropped: zero(), gaps: 0, feesUsd: 0, slippageUsd: 0 },
+    notes: {},
+    health: {},
+    log: [],
+  };
+}
+
+export class Engine {
+  constructor({ market, saved, config, clock = Date.now }) {
+    this.market = market;
+    this.clock = clock;
+    const usable = saved && saved.version === STATE_VERSION && Array.isArray(saved.positions);
+    this.state = usable
+      ? { ...saved, config: sanitizeConfig(saved.config) }
+      : freshState(sanitizeConfig(config, DEFAULT_CONFIG), clock());
+    this.seen = new Set(this.state.seen);
+  }
+
+  start() {
+    if (this.state.running) return;
+    this.state.running = true;
+    this.log('risk', 'info', '開始掃描');
+  }
+
+  /** Stops new entries. Open positions stay managed so their stops keep working. */
+  pause() {
+    if (!this.state.running) return;
+    this.state.running = false;
+    this.state.order = null;
+    this.log('risk', 'info', this.state.positions.length ? '停止進場，持倉仍會照規則出場' : '已暫停');
+  }
+
+  configure(input) {
+    this.state.config = sanitizeConfig(input, this.state.config);
+    this.log('risk', 'info', '設定已更新');
+  }
+
+  /** Plain JSON for the UI; the seen-list is internal and only needed on disk. */
+  snapshot() {
+    const { seen, ...rest } = this.state;
+    return rest;
+  }
+
+  serialize() {
+    return JSON.stringify(this.state);
+  }
+
+  get active() {
+    return this.state.running || this.state.positions.length > 0;
+  }
+
+  async step() {
+    await this.protect();
+    await this.scan();
+  }
+
+  /**
+   * Fills orders and runs exits. Kept apart from scan() so that slow or
+   * rate-limited discovery requests cannot delay a stop.
+   */
+  async protect() {
+    const s = this.state;
+    if (!this.active) return;
+    const now = this.clock();
+    if (s.lastStepAt && now - s.lastStepAt > GAP_MS && s.positions.length) {
+      s.stats.gaps += 1;
+      this.log('exit', 'warn', `程式中斷了 ${Math.round((now - s.lastStepAt) / 60000)} 分鐘，期間沒有執行停損`);
+    }
+    this.rollDay(now);
+    await this.managePositions();
+    this.markEquity();
+    s.lastStepAt = this.clock();
+  }
+
+  async scan() {
+    const s = this.state;
+    if (!s.running) return;
+    const now = this.clock();
+    if (now - s.lastDiscoverAt >= DISCOVER_MS) {
+      s.lastDiscoverAt = now;
+      s.scanPage = 1;
+    }
+    if (s.scanPage > 0) await this.discover();
+    if (s.running && now - s.lastEvaluateAt >= EVALUATE_MS) {
+      s.lastEvaluateAt = now;
+      await this.evaluate();
+    }
+  }
+
+  // --- market data -------------------------------------------------------
+
+  /** Runs one request; returns undefined when the source is down or backing off. */
+  async request(source, fn) {
+    const health = (this.state.health[source] ??= { ok: true, fails: 0, retryAt: 0, lastOkAt: 0, error: '' });
+    if (this.clock() < health.retryAt) return undefined;
+    try {
+      const result = await fn();
+      Object.assign(health, { ok: true, fails: 0, retryAt: 0, lastOkAt: this.clock(), error: '' });
+      return result;
+    } catch (err) {
+      health.ok = false;
+      health.fails += 1;
+      health.error = describeFailure(err);
+      // GeckoTerminal's 429 has no CORS headers, so a browser reports it as a network failure.
+      const throttled = err?.status === 429 || (source === 'gecko' && !err?.status);
+      const backoff = throttled ? 30_000 * Math.min(2, health.fails) : Math.min(60_000, 5_000 * 2 ** (health.fails - 1));
+      health.retryAt = this.clock() + backoff;
+      return undefined;
+    }
+  }
+
+  /** Reads one feed page per call; bursts of requests get rate-limited. */
+  async discover() {
+    const s = this.state;
+    const page = s.scanPage;
+    s.scanPage = page < PAGES_PER_SCAN ? page + 1 : 0;
+    const pools = await this.request('gecko', () => this.market.newPools(page));
+    if (!pools) {
+      s.scanPage = 0;
+      return;
+    }
+    let scanned = 0;
+    let added = 0;
+    for (const p of pools) {
+      const isNew = this.markSeen(p.mint);
+      if (isNew) {
+        scanned += 1;
+        s.stats.scanned += 1;
+      }
+      if (s.watch[p.pool] || s.traded.includes(p.mint)) continue;
+      const verdict = scoutIntake(p, s.config);
+      if (verdict.status === 'reject') {
+        if (isNew) s.stats.dropped.scout += 1;
+        continue;
+      }
+      this.addToWatch(p);
+      added += 1;
+    }
+    this.note('scout', `新掃描 ${scanned} 個幣，${added} 個進入觀察`);
+  }
+
+  markSeen(mint) {
+    const key = mint.slice(0, 12);
+    if (this.seen.has(key)) return false;
+    this.seen.add(key);
+    this.state.seen.push(key);
+    if (this.state.seen.length > MAX_SEEN) this.seen.delete(this.state.seen.shift());
+    return true;
+  }
+
+  addToWatch(p) {
+    const s = this.state;
+    s.stats.watched += 1;
+    s.watch[p.pool] = {
+      ...p, peakLiquidityUsd: p.liquidityUsd, updatedAt: this.clock(),
+      verdicts: {}, passed: [], report: null, reportAt: 0,
+    };
+    const all = Object.values(s.watch);
+    if (all.length > MAX_WATCH) {
+      const oldest = all.reduce((a, b) => (a.createdAt < b.createdAt ? a : b));
+      this.drop(oldest, 'scout');
+    }
+  }
+
+  drop(c, agent) {
+    this.state.stats.dropped[agent] += 1;
+    delete this.state.watch[c.pool];
+  }
+
+  // --- decisions ---------------------------------------------------------
+
+  async evaluate() {
+    const s = this.state;
+    const addresses = Object.keys(s.watch);
+    for (let i = 0; i < addresses.length; i += BATCH) {
+      const pools = await this.request('gecko', () => this.market.pools(addresses.slice(i, i + BATCH)));
+      if (!pools) break;
+      for (const p of pools) {
+        const c = s.watch[p.pool];
+        if (!c) continue;
+        Object.assign(c, p, {
+          updatedAt: this.clock(),
+          peakLiquidityUsd: Math.max(c.peakLiquidityUsd, p.liquidityUsd),
+        });
+      }
+    }
+
+    const budget = { reports: MAX_REPORTS_PER_ROUND };
+    const ready = [];
+    const byLiquidity = Object.values(s.watch).sort((a, b) => b.liquidityUsd - a.liquidityUsd);
+    for (const c of byLiquidity) {
+      if (this.clock() - c.updatedAt > REPORT_TTL_MS) {
+        this.drop(c, 'scout');
+        continue;
+      }
+      if (await this.review(c, budget)) ready.push(c);
+    }
+    for (const c of ready) await this.approve(c);
+  }
+
+  /** Runs every agent before risk; true when they all pass. */
+  async review(c, budget) {
+    const cfg = this.state.config;
+    c.verdicts = {};
+    if (!this.judge(c, 'scout', scout(c, cfg, this.clock(), c.peakLiquidityUsd))) return false;
+    if (!this.judge(c, 'hype', hype(c, cfg))) return false;
+
+    if (!c.report || this.clock() - c.reportAt > REPORT_TTL_MS) {
+      if (budget.reports <= 0) return this.judge(c, 'rug', { status: 'wait', reason: '排隊等待合約檢查' });
+      budget.reports -= 1;
+      const report = await this.request('rugcheck', () => this.market.rugReport(c.mint, c.pool));
+      if (!report) return this.judge(c, 'rug', { status: 'wait', reason: '暫時取不到合約報告' });
+      c.report = report;
+      // An unlisted pool is usually indexed within a minute, so do not cache that answer.
+      c.reportAt = report.lpLockedPct === null ? 0 : this.clock();
+    }
+    if (!this.judge(c, 'rug', rug(c.report, cfg))) return false;
+    return this.judge(c, 'whale', whale(c.report, cfg));
+  }
+
+  judge(c, agent, verdict) {
+    c.verdicts[agent] = verdict;
+    const s = this.state;
+    if (verdict.status === 'pass') {
+      if (!c.passed.includes(agent)) {
+        c.passed.push(agent);
+        s.stats.passed[agent] += 1;
+        if (agent !== 'scout') this.note(agent, `${c.symbol} 通過：${verdict.reason}`);
+      }
+      return true;
+    }
+    if (verdict.status === 'reject') {
+      this.log(agent, 'reject', `淘汰 ${c.symbol}：${verdict.reason}`, c.pool);
+      this.drop(c, agent);
+    } else if (agent !== 'scout') {
+      this.note(agent, `${c.symbol}：${verdict.reason}`);
+    }
+    return false;
+  }
+
+  async approve(c) {
+    const s = this.state;
+    if (!s.running) return;
+    if (s.order) {
+      this.judge(c, 'risk', { status: 'wait', reason: '等待另一筆買單成交' });
+      return;
+    }
+    const now = this.clock();
+    const cooldownLeftMin = s.lastLossAt ? s.config.cooldownMin - (now - s.lastLossAt) / 60000 : 0;
+    const ctx = {
+      alreadyTraded: s.traded.includes(c.mint),
+      openPositions: s.positions.length,
+      dayLossPct: Math.max(0, (1 - s.equity / s.day.startEquity) * 100),
+      cooldownLeftMin,
+      sizeUsd: Math.min(s.cash, s.equity * (s.config.positionPct / 100)),
+      impactPct: 0,
+    };
+    const early = risk(ctx, s.config);
+    if (early.status !== 'pass') {
+      this.judge(c, 'risk', early);
+      return;
+    }
+
+    const quotes = await this.request('dex', () => this.market.quotes([c.pool]));
+    if (!s.running) return;
+    const quote = quotes?.find((q) => q.pool === c.pool);
+    const problem = this.quoteProblem(quote, c.priceUsd);
+    if (problem) {
+      this.judge(c, 'risk', { status: 'wait', reason: problem });
+      return;
+    }
+    ctx.impactPct = simulateBuy(ctx.sizeUsd, quote, s.config)?.impactPct ?? 100;
+    if (!this.judge(c, 'risk', risk(ctx, s.config))) return;
+
+    s.order = {
+      pool: c.pool, mint: c.mint, symbol: c.symbol, dex: c.dex,
+      sizeUsd: ctx.sizeUsd, decisionPrice: quote.priceUsd, quoteKey: quoteKey(quote), at: this.clock(),
+    };
+    this.log('risk', 'info', `核准買入 ${c.symbol}，等待下一筆報價成交`, c.pool);
+  }
+
+  /** GeckoTerminal can show stale liquidity for a drained pool, so entry needs both sources to agree. */
+  quoteProblem(quote, referencePrice) {
+    if (!quote) return 'DexScreener 還沒有報價';
+    if (depthUsd(quote) * 2 < this.state.config.minLiquidityUsd * 0.8) return '兩個來源的流動性對不上';
+    if (Math.abs(quote.priceUsd / referencePrice - 1) > MAX_FILL_DRIFT) return '價格變動太快或兩個來源不一致';
+    return null;
+  }
+
+  // --- execution ---------------------------------------------------------
+
+  /**
+   * Orders fill at the first new quote after the decision, never at the price
+   * that triggered them. That lag is what a live bot would also suffer.
+   */
+  async managePositions() {
+    const s = this.state;
+    // scan() may place an order while the request is in flight; that one waits for the next quote.
+    const { order } = s;
+    const pools = [...new Set([...s.positions.map((p) => p.pool), ...(order ? [order.pool] : [])])];
+    if (!pools.length) return;
+    const quotes = await this.request('dex', () => this.market.quotes(pools));
+    if (!quotes) {
+      if (order && s.order === order && this.clock() - order.at > ORDER_TTL_MS) this.cancelOrder('等不到報價');
+      return;
+    }
+    const byPool = new Map(quotes.map((q) => [q.pool, q]));
+    for (const p of [...s.positions]) this.managePosition(p, byPool.get(p.pool));
+    if (order && s.order === order) this.fillBuy(byPool.get(order.pool));
+  }
+
+  isRepeat(quote, order) {
+    return quoteKey(quote) === order.quoteKey && this.clock() - order.at < QUOTE_CACHE_MS;
+  }
+
+  cancelOrder(reason) {
+    this.log('risk', 'info', `取消買入 ${this.state.order.symbol}：${reason}`, this.state.order.pool);
+    this.state.order = null;
+  }
+
+  fillBuy(quote) {
+    const s = this.state;
+    const { order } = s;
+    if (quote && this.isRepeat(quote, order)) return;
+    const problem = this.quoteProblem(quote, order.decisionPrice);
+    if (problem) {
+      this.cancelOrder(problem);
+      return;
+    }
+    const size = Math.min(order.sizeUsd, s.cash);
+    const fill = simulateBuy(size, quote, s.config);
+    if (!fill) {
+      this.cancelOrder('資金不足以支付手續費');
+      return;
+    }
+    const now = this.clock();
+    s.cash -= size;
+    s.stats.feesUsd += fill.feesUsd;
+    s.stats.slippageUsd += fill.slippageUsd;
+    s.traded.push(order.mint);
+    if (s.traded.length > MAX_TRADES) s.traded.shift();
+    s.positions.push({
+      pool: order.pool, mint: order.mint, symbol: order.symbol, dex: order.dex,
+      openedAt: now, tokens: fill.tokens, entryPrice: fill.price, spentUsd: size, receivedUsd: 0,
+      feesUsd: fill.feesUsd, entryLiquidityUsd: quote.liquidityUsd, peakPrice: quote.priceUsd,
+      quote, valueUsd: simulateSell(fill.tokens, quote, s.config).receivedUsd,
+      tookProfit: false, pending: null, suspectPrice: 0, missingSince: 0, prices: [{ t: now, v: quote.priceUsd }],
+    });
+    s.order = null;
+    delete s.watch[order.pool];
+    this.log('risk', 'buy', `買入 ${order.symbol} $${size.toFixed(2)}，滑價 ${fill.impactPct.toFixed(2)}%`, order.pool);
+  }
+
+  managePosition(p, quote) {
+    const s = this.state;
+    const now = this.clock();
+    if (!quote || !(quote.priceUsd > 0)) {
+      p.missingSince ||= now;
+      if (now - p.missingSince >= WRITE_OFF_MS) {
+        this.closePosition(p, 'writeoff', '報價消失超過 10 分鐘，以歸零計算');
+      }
+      return;
+    }
+    p.missingSince = 0;
+
+    // A lone spike is usually a bad tick; act on it only once a second quote agrees.
+    const last = p.quote.priceUsd;
+    if (quote.priceUsd > last * 3) {
+      const confirmed = p.suspectPrice && Math.abs(quote.priceUsd / p.suspectPrice - 1) < 0.5;
+      if (!confirmed) {
+        p.suspectPrice = quote.priceUsd;
+        return;
+      }
+    }
+    p.suspectPrice = 0;
+    p.quote = quote;
+    p.peakPrice = Math.max(p.peakPrice, quote.priceUsd);
+    p.prices.push({ t: now, v: quote.priceUsd });
+    if (p.prices.length > 500) p.prices = p.prices.filter((_, i) => i % 2 === 0 || i === p.prices.length - 1);
+
+    if (p.pending) {
+      if (this.isRepeat(quote, p.pending)) return;
+      this.fillSell(p, p.pending, quote);
+      if (!s.positions.includes(p)) return;
+    }
+    p.valueUsd = simulateSell(p.tokens, quote, s.config).receivedUsd;
+
+    const signal = exit(p, quote, s.config, now);
+    if (signal) {
+      p.pending = { ...signal, quoteKey: quoteKey(quote), at: now };
+      this.note('exit', `${p.symbol}：${signal.reason}`);
+    } else {
+      this.note('exit', `${p.symbol} 目前 ${((quote.priceUsd / p.entryPrice - 1) * 100).toFixed(1)}%`);
+    }
+  }
+
+  fillSell(p, signal, quote) {
+    const s = this.state;
+    const tokens = p.tokens * signal.fraction;
+    const fill = simulateSell(tokens, quote, s.config);
+    p.pending = null;
+    p.tokens -= tokens;
+    p.receivedUsd += fill.receivedUsd;
+    p.feesUsd += fill.feesUsd;
+    s.cash += fill.receivedUsd;
+    s.stats.feesUsd += fill.feesUsd;
+    s.stats.slippageUsd += fill.slippageUsd;
+    if (signal.fraction < 1) {
+      p.tookProfit = true;
+      p.peakPrice = quote.priceUsd;
+      this.log('exit', 'sell', `賣出一半 ${p.symbol}，收回 $${fill.receivedUsd.toFixed(2)}`, p.pool);
+      return;
+    }
+    this.closePosition(p, signal.kind, signal.reason);
+  }
+
+  closePosition(p, kind, reason) {
+    const s = this.state;
+    const now = this.clock();
+    const pnlUsd = p.receivedUsd - p.spentUsd;
+    s.positions = s.positions.filter((x) => x !== p);
+    s.trades.push({
+      pool: p.pool, mint: p.mint, symbol: p.symbol, openedAt: p.openedAt, closedAt: now,
+      spentUsd: p.spentUsd, receivedUsd: p.receivedUsd, feesUsd: p.feesUsd,
+      pnlUsd, pnlPct: (pnlUsd / p.spentUsd) * 100, kind, reason,
+    });
+    if (s.trades.length > MAX_TRADES) s.trades.shift();
+    if (pnlUsd < 0) s.lastLossAt = now;
+    this.log('exit', pnlUsd >= 0 ? 'win' : 'loss', `平倉 ${p.symbol} ${signed(pnlUsd)}：${reason}`, p.pool);
+  }
+
+  // --- bookkeeping -------------------------------------------------------
+
+  /** Open positions are valued at what selling right now would return. */
+  markEquity() {
+    const s = this.state;
+    const now = this.clock();
+    s.equity = s.cash + s.positions.reduce((sum, p) => sum + p.valueUsd, 0);
+    s.peakEquity = Math.max(s.peakEquity, s.equity);
+    s.maxDrawdownPct = Math.max(s.maxDrawdownPct, (1 - s.equity / s.peakEquity) * 100);
+    const curve = s.equityCurve;
+    if (now - curve[curve.length - 1].t >= EQUITY_MS) {
+      curve.push({ t: now, v: s.equity });
+      if (curve.length > MAX_EQUITY_POINTS) {
+        s.equityCurve = curve.filter((_, i) => i % 2 === 0 || i === curve.length - 1);
+      }
+    }
+  }
+
+  rollDay(now) {
+    const key = new Date(now).toDateString();
+    if (this.state.day.key !== key) this.state.day = { key, startEquity: this.state.equity };
+  }
+
+  note(agent, text) {
+    this.state.notes[agent] = { t: this.clock(), text };
+  }
+
+  log(agent, level, text, pool = '') {
+    this.state.log.push({ t: this.clock(), agent, level, text, pool });
+    if (this.state.log.length > MAX_LOG) this.state.log.shift();
+    this.note(agent, text);
+  }
+}
+
+export { FUNNEL };

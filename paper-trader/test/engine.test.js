@@ -283,3 +283,18 @@ test('a repeated cached quote does not fill an order until the cache has expired
   s = await quiet.step(6);
   assert.equal(s.trades.length, 1);
 });
+
+test('a pending buy is not replaced by a later candidate', async () => {
+  const h = harness();
+  h.engine.state.config.maxPositions = 3;
+  h.engine.market.newPools = async () => ['A', 'B'].map((id) => goodPool(h.now, { pool: id, mint: `M${id}`, symbol: id }));
+  h.engine.market.pools = h.engine.market.newPools;
+  h.engine.market.quotes = async (pools) => pools.map((pool) => quoteAt(1, 40000, pool));
+  let s = await h.step();
+  const first = s.order.pool;
+  s = await h.step(4);
+  assert.equal(s.order.pool, first);
+  s = await h.step(10);
+  assert.deepEqual(s.positions.map((p) => p.pool).sort(), ['A', 'B']);
+  assertBalanced(s);
+});

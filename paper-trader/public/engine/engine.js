@@ -295,11 +295,15 @@ export class Engine {
   async approve(c) {
     const s = this.state;
     if (!s.running) return;
+    if (s.order) {
+      this.judge(c, 'risk', { status: 'wait', reason: '等待另一筆買單成交' });
+      return;
+    }
     const now = this.clock();
     const cooldownLeftMin = s.lastLossAt ? s.config.cooldownMin - (now - s.lastLossAt) / 60000 : 0;
     const ctx = {
       alreadyTraded: s.traded.includes(c.mint),
-      openPositions: s.positions.length + (s.order ? 1 : 0),
+      openPositions: s.positions.length,
       dayLossPct: Math.max(0, (1 - s.equity / s.day.startEquity) * 100),
       cooldownLeftMin,
       sizeUsd: Math.min(s.cash, s.equity * (s.config.positionPct / 100)),

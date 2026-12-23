@@ -27,13 +27,15 @@ const goodReport = {
 };
 
 function harness(over = {}) {
-  const h = { now: T0, quote: quoteAt(1), pool: {}, report: goodReport, dexDown: false, ...over };
+  const h = { now: T0, quote: quoteAt(1), pool: {}, report: goodReport, dexDown: false, cached: false, ticks: 0, ...over };
   const market = {
     newPools: async (page) => (page === 1 ? [goodPool(h.now, h.pool)] : []),
     pools: async () => [goodPool(h.now, h.pool)],
     quotes: async () => {
       if (h.dexDown) throw new SourceError('dex', 500);
-      return h.quote ? [h.quote] : [];
+      if (!h.quote) return [];
+      if (!h.cached) h.ticks += 1;
+      return [{ ...h.quote, baseReserve: h.quote.baseReserve * (1 + h.ticks * 1e-9) }];
     },
     rugReport: async () => h.report,
   };
@@ -253,11 +255,31 @@ test('an order placed while quotes are in flight waits for the next quote', asyn
   await h.open();
   h.engine.state.config.maxPositions = 2;
   const { quotes } = h.engine.market;
-  const order = { pool: 'P2', mint: 'M2', symbol: 'B', dex: 'pumpswap', sizeUsd: 20, decisionPrice: 1, at: h.now };
+  const order = { pool: 'P2', mint: 'M2', symbol: 'B', dex: 'pumpswap', sizeUsd: 20, decisionPrice: 1, quoteKey: '', at: h.now };
   h.engine.market.quotes = async (pools) => {
     h.engine.state.order = order;
     return quotes(pools);
   };
   await h.engine.protect();
   assert.equal(h.engine.state.order, order);
+});
+
+test('a repeated cached quote does not fill an order until the cache has expired', async () => {
+  const h = harness();
+  await h.open();
+  h.cached = true;
+  h.quote = quoteAt(0.8);
+  let s = await h.step(3);
+  assert.equal(s.trades.length, 0);
+  assert.equal(s.positions[0].pending.kind, 'stop');
+  h.quote = quoteAt(0.6);
+  s = await h.step();
+  assert.ok(s.trades[0].pnlPct < -38);
+
+  const quiet = harness();
+  await quiet.open();
+  quiet.cached = true;
+  quiet.quote = quoteAt(0.8);
+  s = await quiet.step(6);
+  assert.equal(s.trades.length, 1);
 });

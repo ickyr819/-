@@ -13,6 +13,8 @@ const MAX_WATCH = 90;
 const MAX_REPORTS_PER_ROUND = 4;
 const REPORT_TTL_MS = 5 * 60_000;
 const ORDER_TTL_MS = 60_000;
+// DexScreener caches quotes for about 30 s, so an unchanged quote is a repeat until this has passed.
+const QUOTE_CACHE_MS = 40_000;
 const MAX_FILL_DRIFT = 0.1;
 const GAP_MS = 120_000;
 const WRITE_OFF_MS = 10 * 60_000;
@@ -22,6 +24,8 @@ const MAX_EQUITY_POINTS = 2000;
 const MAX_SEEN = 6000;
 
 const FUNNEL = ['scout', 'hype', 'rug', 'whale', 'risk'];
+
+const quoteKey = (q) => `${q.priceUsd}|${q.baseReserve}|${q.quoteReserve}`;
 
 const signed = (n) => `${n >= 0 ? '+' : '-'}$${Math.abs(n).toFixed(2)}`;
 
@@ -320,7 +324,7 @@ export class Engine {
 
     s.order = {
       pool: c.pool, mint: c.mint, symbol: c.symbol, dex: c.dex,
-      sizeUsd: ctx.sizeUsd, decisionPrice: quote.priceUsd, at: this.clock(),
+      sizeUsd: ctx.sizeUsd, decisionPrice: quote.priceUsd, quoteKey: quoteKey(quote), at: this.clock(),
     };
     this.log('risk', 'info', `核准買入 ${c.symbol}，等待下一筆報價成交`, c.pool);
   }
@@ -336,8 +340,8 @@ export class Engine {
   // --- execution ---------------------------------------------------------
 
   /**
-   * Orders decided in an earlier step fill at this step's quote, never at the
-   * price that triggered them. That lag is what a live bot would also suffer.
+   * Orders fill at the first new quote after the decision, never at the price
+   * that triggered them. That lag is what a live bot would also suffer.
    */
   async managePositions() {
     const s = this.state;
@@ -355,6 +359,10 @@ export class Engine {
     if (order && s.order === order) this.fillBuy(byPool.get(order.pool));
   }
 
+  isRepeat(quote, order) {
+    return quoteKey(quote) === order.quoteKey && this.clock() - order.at < QUOTE_CACHE_MS;
+  }
+
   cancelOrder(reason) {
     this.log('risk', 'info', `取消買入 ${this.state.order.symbol}：${reason}`, this.state.order.pool);
     this.state.order = null;
@@ -363,6 +371,7 @@ export class Engine {
   fillBuy(quote) {
     const s = this.state;
     const { order } = s;
+    if (quote && this.isRepeat(quote, order)) return;
     const problem = this.quoteProblem(quote, order.decisionPrice);
     if (problem) {
       this.cancelOrder(problem);
@@ -420,6 +429,7 @@ export class Engine {
     if (p.prices.length > 500) p.prices = p.prices.filter((_, i) => i % 2 === 0 || i === p.prices.length - 1);
 
     if (p.pending) {
+      if (this.isRepeat(quote, p.pending)) return;
       this.fillSell(p, p.pending, quote);
       if (!s.positions.includes(p)) return;
     }
@@ -427,7 +437,7 @@ export class Engine {
 
     const signal = exit(p, quote, s.config, now);
     if (signal) {
-      p.pending = signal;
+      p.pending = { ...signal, quoteKey: quoteKey(quote), at: now };
       this.note('exit', `${p.symbol}：${signal.reason}`);
     } else {
       this.note('exit', `${p.symbol} 目前 ${((quote.priceUsd / p.entryPrice - 1) * 100).toFixed(1)}%`);

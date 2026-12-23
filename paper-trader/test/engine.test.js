@@ -235,3 +235,29 @@ test('state survives a restart and reports the gap', async () => {
   await revived.step();
   assert.equal(revived.state.stats.gaps, 1);
 });
+
+test('a hanging scan does not delay the stop loss', async () => {
+  const h = harness();
+  await h.open();
+  h.engine.market.newPools = () => new Promise(() => {});
+  h.now += 60000;
+  h.engine.scan();
+  h.quote = quoteAt(0.7);
+  await h.engine.protect();
+  await h.engine.protect();
+  assert.equal(h.engine.state.trades[0].kind, 'stop');
+});
+
+test('an order placed while quotes are in flight waits for the next quote', async () => {
+  const h = harness();
+  await h.open();
+  h.engine.state.config.maxPositions = 2;
+  const { quotes } = h.engine.market;
+  const order = { pool: 'P2', mint: 'M2', symbol: 'B', dex: 'pumpswap', sizeUsd: 20, decisionPrice: 1, at: h.now };
+  h.engine.market.quotes = async (pools) => {
+    h.engine.state.order = order;
+    return quotes(pools);
+  };
+  await h.engine.protect();
+  assert.equal(h.engine.state.order, order);
+});

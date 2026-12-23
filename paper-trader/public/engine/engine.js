@@ -34,6 +34,7 @@ export function freshState(config, now) {
     startedAt: now,
     lastStepAt: 0,
     lastDiscoverAt: 0,
+    scanPage: 0,
     lastEvaluateAt: 0,
     startingCash: config.startingCashUsd,
     cash: config.startingCashUsd,
@@ -101,6 +102,15 @@ export class Engine {
   }
 
   async step() {
+    await this.protect();
+    await this.scan();
+  }
+
+  /**
+   * Fills orders and runs exits. Kept apart from scan() so that slow or
+   * rate-limited discovery requests cannot delay a stop.
+   */
+  async protect() {
     const s = this.state;
     if (!this.active) return;
     const now = this.clock();
@@ -109,18 +119,24 @@ export class Engine {
       this.log('exit', 'warn', `程式中斷了 ${Math.round((now - s.lastStepAt) / 60000)} 分鐘，期間沒有執行停損`);
     }
     this.rollDay(now);
-
     await this.managePositions();
-    if (s.running && now - s.lastDiscoverAt >= DISCOVER_MS) {
+    this.markEquity();
+    s.lastStepAt = this.clock();
+  }
+
+  async scan() {
+    const s = this.state;
+    if (!s.running) return;
+    const now = this.clock();
+    if (now - s.lastDiscoverAt >= DISCOVER_MS) {
       s.lastDiscoverAt = now;
-      await this.discover();
+      s.scanPage = 1;
     }
+    if (s.scanPage > 0) await this.discover();
     if (s.running && now - s.lastEvaluateAt >= EVALUATE_MS) {
       s.lastEvaluateAt = now;
       await this.evaluate();
     }
-    this.markEquity();
-    s.lastStepAt = this.clock();
   }
 
   // --- market data -------------------------------------------------------
@@ -143,28 +159,32 @@ export class Engine {
     }
   }
 
+  /** Reads one feed page per call; bursts of requests get rate-limited. */
   async discover() {
     const s = this.state;
+    const page = s.scanPage;
+    s.scanPage = page < PAGES_PER_SCAN ? page + 1 : 0;
+    const pools = await this.request('gecko', () => this.market.newPools(page));
+    if (!pools) {
+      s.scanPage = 0;
+      return;
+    }
     let scanned = 0;
     let added = 0;
-    for (let page = 1; page <= PAGES_PER_SCAN; page += 1) {
-      const pools = await this.request('gecko', () => this.market.newPools(page));
-      if (!pools) break;
-      for (const p of pools) {
-        const isNew = this.markSeen(p.mint);
-        if (isNew) {
-          scanned += 1;
-          s.stats.scanned += 1;
-        }
-        if (s.watch[p.pool] || s.traded.includes(p.mint)) continue;
-        const verdict = scoutIntake(p, s.config);
-        if (verdict.status === 'reject') {
-          if (isNew) s.stats.dropped.scout += 1;
-          continue;
-        }
-        this.addToWatch(p);
-        added += 1;
+    for (const p of pools) {
+      const isNew = this.markSeen(p.mint);
+      if (isNew) {
+        scanned += 1;
+        s.stats.scanned += 1;
       }
+      if (s.watch[p.pool] || s.traded.includes(p.mint)) continue;
+      const verdict = scoutIntake(p, s.config);
+      if (verdict.status === 'reject') {
+        if (isNew) s.stats.dropped.scout += 1;
+        continue;
+      }
+      this.addToWatch(p);
+      added += 1;
     }
     this.note('scout', `新掃描 ${scanned} 個幣，${added} 個進入觀察`);
   }
@@ -321,16 +341,18 @@ export class Engine {
    */
   async managePositions() {
     const s = this.state;
-    const pools = [...new Set([...s.positions.map((p) => p.pool), ...(s.order ? [s.order.pool] : [])])];
+    // scan() may place an order while the request is in flight; that one waits for the next quote.
+    const { order } = s;
+    const pools = [...new Set([...s.positions.map((p) => p.pool), ...(order ? [order.pool] : [])])];
     if (!pools.length) return;
     const quotes = await this.request('dex', () => this.market.quotes(pools));
     if (!quotes) {
-      if (s.order && this.clock() - s.order.at > ORDER_TTL_MS) this.cancelOrder('等不到報價');
+      if (order && s.order === order && this.clock() - order.at > ORDER_TTL_MS) this.cancelOrder('等不到報價');
       return;
     }
     const byPool = new Map(quotes.map((q) => [q.pool, q]));
     for (const p of [...s.positions]) this.managePosition(p, byPool.get(p.pool));
-    if (s.order) this.fillBuy(byPool.get(s.order.pool));
+    if (order && s.order === order) this.fillBuy(byPool.get(order.pool));
   }
 
   cancelOrder(reason) {

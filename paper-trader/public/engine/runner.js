@@ -6,24 +6,29 @@ const STEP_MS = 10_000;
 /** Drives an engine on a timer. Shared by the browser worker and the Node server. */
 export function createRunner({ saved, onState, market = createMarket() }) {
   let engine = new Engine({ market, saved });
-  let stepping = false;
 
-  async function tick() {
-    if (stepping) return;
-    stepping = true;
-    const current = engine;
-    try {
-      await current.step();
-    } catch (err) {
-      console.error(err);
-      current.log('risk', 'warn', `內部錯誤：${String(err?.message ?? err).slice(0, 160)}`);
-    } finally {
-      stepping = false;
-    }
-    if (current === engine) onState?.(engine);
+  /** One loop per method; a round that overruns the interval skips, never overlaps. */
+  function loop(method) {
+    let busy = false;
+    return async () => {
+      if (busy) return;
+      busy = true;
+      const current = engine;
+      try {
+        await current[method]();
+      } catch (err) {
+        console.error(err);
+        current.log('risk', 'warn', `內部錯誤：${String(err?.message ?? err).slice(0, 160)}`);
+      } finally {
+        busy = false;
+      }
+      if (current === engine) onState?.(engine);
+    };
   }
 
-  const timer = setInterval(tick, STEP_MS);
+  const protect = loop('protect');
+  const scan = loop('scan');
+  const timers = [setInterval(protect, STEP_MS), setInterval(scan, STEP_MS)];
 
   return {
     get engine() { return engine; },
@@ -37,9 +42,9 @@ export function createRunner({ saved, onState, market = createMarket() }) {
         engine = new Engine({ market, config: previous });
       } else return false;
       onState?.(engine);
-      if (type === 'start') tick();
+      if (type === 'start') scan();
       return true;
     },
-    stop() { clearInterval(timer); },
+    stop() { timers.forEach(clearInterval); },
   };
 }

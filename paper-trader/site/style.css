@@ -159,7 +159,29 @@ input:invalid { border-color: var(--down); }
 .dialog-actions { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-top: 4px; }
 .spacer { flex: 1; }
 
+.view-switch { display: inline-flex; border: 1px solid var(--line); border-radius: 8px; overflow: hidden; }
+.view-switch button { border: 0; border-radius: 0; }
+.view-switch button[aria-pressed="true"] { background: var(--solid); color: var(--on-solid); }
+.desk { max-width: 1320px; margin-inline: auto; padding: 0 20px 28px; }
+.desk-toolbar, .desk-toolbar form { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.desk-toolbar { justify-content: space-between; margin-bottom: 14px; }
+.desk-toolbar input { width: min(280px, 70vw); text-align: left; }
+.desk-grid { display: grid; grid-template-columns: 220px minmax(0, 1.4fr) minmax(240px, .8fr); gap: 14px; }
+.desk-watch { display: flex; flex-direction: column; gap: 6px; }
+.desk-watch-item, .desk-list button { width: 100%; text-align: left; }
+.desk-watch-item.is-on { background: var(--solid); color: var(--on-solid); }
+.desk-stats { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; margin: 12px 0; }
+.desk-stats div { background: var(--sunk); border-radius: 8px; padding: 8px; }
+.desk-stats dt { color: var(--muted); font-size: 12px; }
+.desk-stats dd { margin: 2px 0 0; font-weight: 600; }
+.desk-chart { width: 100%; height: 280px; display: block; margin: 8px 0 14px; }
+.desk-list { list-style: none; margin: 0 0 14px; padding: 0; display: flex; flex-direction: column; gap: 8px; }
+.desk-list a, .linkish { color: inherit; }
+.linkish { border: 0; background: none; padding: 0; color: var(--muted); font: inherit; cursor: pointer; }
+.sym-links { display: inline-flex; gap: 8px; align-items: baseline; }
+
 @media (max-width: 1000px) {
+  .desk-grid, .desk-stats { grid-template-columns: minmax(0, 1fr); }
   .equity, .stats, .position, .watch, .opportunities, .trades, .feed { grid-column: 1 / -1; }
   #agents { grid-template-columns: repeat(3, minmax(0, 1fr)); }
   .stats dl { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 9px 28px; }

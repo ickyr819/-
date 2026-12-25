@@ -37,7 +37,9 @@ function tokenLink(item) {
   const symbol = item.symbol || item.pool;
   const label = h('span', { class: 'sym', title: item.name || symbol }, symbol);
   if (!/^[A-Z][A-Z0-9.\-]{0,9}$/.test(symbol)) return label;
-  return h('a', { href: `https://finance.yahoo.com/quote/${encodeURIComponent(symbol)}`, target: '_blank', rel: 'noopener noreferrer' }, label);
+  return h('span', { class: 'sym-links' },
+    h('a', { href: `https://finance.yahoo.com/quote/${encodeURIComponent(symbol)}`, target: '_blank', rel: 'noopener noreferrer' }, label),
+    h('button', { type: 'button', class: 'linkish', onclick: () => window.openResearch?.(symbol) }, '研究'));
 }
 
 // --- sections ------------------------------------------------------------

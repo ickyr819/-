@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { ASSETS } from './assets.js';
 import { loadState, saveState } from './db.js';
 import { createRunner } from './engine/runner.js';
+import { analyzeStock, getBooks, getFlash, getFlow, getMovers, getNews, getQuote, searchSymbols } from './research/desk.js';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 
@@ -92,6 +93,17 @@ async function serveFile(pathname, res) {
 }
 
 const allowedHosts = new Set([`127.0.0.1:${PORT}`, `localhost:${PORT}`]);
+const researchHits = [];
+
+function allowResearch() {
+  const now = Date.now();
+  const fresh = researchHits.filter((time) => now - time < 60_000);
+  researchHits.length = 0;
+  researchHits.push(...fresh);
+  if (researchHits.length >= 120) return false;
+  researchHits.push(now);
+  return true;
+}
 
 async function main() {
   let saved = await loadState();
@@ -129,6 +141,42 @@ async function main() {
         return res.end(body);
       } catch {
         return sendJson(res, 502, { error: 'yahoo unavailable' });
+      }
+    }
+    if (pathname.startsWith('/api/research/')) {
+      if (!allowResearch()) return sendJson(res, 429, { ok: false, error: '查詢太頻繁，請稍後再試' });
+      const url = new URL(req.url, 'http://localhost');
+      try {
+        if (pathname === '/api/research/quote' && req.method === 'GET') {
+          return sendJson(res, 200, await getQuote(url.searchParams.get('symbol'), url.searchParams.get('range')));
+        }
+        if (pathname === '/api/research/search' && req.method === 'GET') {
+          return sendJson(res, 200, await searchSymbols(url.searchParams.get('q'), url.searchParams.get('market')));
+        }
+        if (pathname === '/api/research/news' && req.method === 'GET') {
+          return sendJson(res, 200, await getNews(url.searchParams.get('symbol'), url.searchParams.get('name')));
+        }
+        if (pathname === '/api/research/flash' && req.method === 'GET') {
+          return sendJson(res, 200, await getFlash(url.searchParams.get('market')));
+        }
+        if (pathname === '/api/research/movers' && req.method === 'GET') {
+          return sendJson(res, 200, await getMovers(url.searchParams.get('market')));
+        }
+        if (pathname === '/api/research/flow' && req.method === 'GET') {
+          return sendJson(res, 200, await getFlow());
+        }
+        if (pathname === '/api/research/books' && req.method === 'GET') {
+          return sendJson(res, 200, await getBooks(url.searchParams.get('symbol')));
+        }
+        if (pathname === '/api/research/analyze' && req.method === 'POST') {
+          if (!req.headers['content-type']?.startsWith('application/json')) {
+            return sendJson(res, 415, { error: 'expected JSON' });
+          }
+          return sendJson(res, 200, await analyzeStock(await readBody(req)));
+        }
+        return sendJson(res, 404, { error: 'not found' });
+      } catch {
+        return sendJson(res, 502, { error: 'research unavailable' });
       }
     }
     if (pathname === '/api/command' && req.method === 'POST') {

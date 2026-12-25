@@ -41,6 +41,12 @@ function tokenLink(item) {
 
 // --- sections ------------------------------------------------------------
 
+function sourceSummary(s) {
+  const names = { gecko: 'GeckoTerminal', dex: 'DexScreener', rugcheck: 'RugCheck' };
+  const bad = Object.entries(names).filter(([id]) => s.health[id] && !s.health[id].ok).map(([, name]) => name);
+  return bad.length ? `資料來源異常：${bad.join('、')}` : '資料來源正常';
+}
+
 function renderHeader(s) {
   const holding = s.positions.length > 0;
   const button = $('toggle');
@@ -50,6 +56,13 @@ function renderHeader(s) {
   status.classList.toggle('live', s.running || holding);
   const where = client?.mode === 'browser' ? '，請保持分頁開啟' : '';
   status.textContent = s.running ? `掃描中${where}` : holding ? `只管理持倉${where}` : '未執行';
+
+  const now = s.lastStepAt || Date.now();
+  const parts = [];
+  if (s.running && s.runStartedAt) parts.push(`已連續執行 ${duration(now - s.runStartedAt)}`);
+  parts.push(s.lastScanOkAt ? `上次成功掃描 ${clockTime(s.lastScanOkAt)}` : '尚未完成掃描');
+  parts.push(sourceSummary(s));
+  $('run-meta').textContent = parts.join('　');
 }
 
 function renderEquity(s) {
@@ -76,6 +89,12 @@ function renderStats(s) {
   const losses = s.trades.filter((t) => t.pnlUsd <= 0);
   const sum = (list) => list.reduce((a, t) => a + t.pnlUsd, 0);
   const average = (list) => (list.length ? signedMoney(sum(list) / list.length) : '–');
+  const today = new Date(s.lastStepAt || Date.now()).toDateString();
+  const opportunities = s.opportunities ?? [];
+  const todayOps = opportunities.filter((o) => new Date(o.foundAt).toDateString() === today);
+  const missed = todayOps.filter((o) => o.outcome === 'missed');
+  const bought = opportunities.filter((o) => o.outcome === 'bought' && o.follow?.pnlUsd != null);
+  const boughtPnl = bought.reduce((sum, o) => sum + o.follow.pnlUsd, 0);
   const rows = [
     ['可用現金', money(s.cash)],
     ['完成交易', `${s.trades.length} 筆`],
@@ -85,6 +104,9 @@ function renderStats(s) {
     ['最大回落', `${s.maxDrawdownPct.toFixed(1)}%`],
     ['手續費', money(s.stats.feesUsd)],
     ['滑價成本', money(s.stats.slippageUsd)],
+    ['今日機會', `${todayOps.length} 筆`],
+    ['今日錯過', `${missed.length} 筆`],
+    ['已買入追蹤損益', bought.length ? signedMoney(boughtPnl) : '–', bought.length ? tone(boughtPnl) : ''],
   ];
   renderInto($('stats'), rows, () => rows.map(([label, value, cls]) => (
     h('div', {}, h('dt', {}, label), h('dd', { class: value === '–' ? '' : cls }, value))
@@ -172,6 +194,30 @@ function renderWatch(s) {
     : h('tr', {}, h('td', { colspan: 6, class: 'wrap' }, h('p', { class: 'empty' }, s.running ? '正在等第一批符合條件的池子。' : '開始後會列出值得觀察的新幣。')))));
 }
 
+function outcomeLabel(outcome) {
+  if (outcome === 'bought') return '已模擬買入';
+  if (outcome === 'missed') return '錯過';
+  return '等待風控';
+}
+
+function renderOpportunities(s) {
+  const rows = [...(s.opportunities ?? [])].reverse().slice(0, 200);
+  $('opportunity-count').textContent = rows.length ? `${rows.length} 筆` : '';
+  renderInto($('opportunities'), rows, () => (rows.length ? rows.map((o) => {
+    const pnl = o.follow?.pnlUsd;
+    const pnlText = pnl == null ? (o.follow?.note ?? '追蹤中') : `${signedMoney(pnl)}（${signedPct(o.follow.pnlPct)}）`;
+    const reason = o.outcome === 'missed' ? (o.missReason || '未進場')
+      : o.outcome === 'bought' ? (o.reasons?.whale || '通過關卡')
+        : '等待風控決定';
+    return h('tr', {},
+      h('td', {}, dayTime(o.foundAt)),
+      h('td', {}, tokenLink(o)),
+      h('td', {}, outcomeLabel(o.outcome)),
+      h('td', { class: 'wrap muted' }, reason),
+      h('td', { class: `n ${pnl == null ? 'muted' : tone(pnl)}` }, pnlText));
+  }) : h('tr', {}, h('td', { colspan: 5, class: 'wrap' }, h('p', { class: 'empty' }, s.running ? '通過前四關的新幣會記在這裡，並追蹤後續走勢。' : '開始後會把找到的機會記在這裡。')))));
+}
+
 function renderTrades(s) {
   const rows = [...s.trades].reverse().slice(0, 200);
   renderInto($('trades'), rows, () => (rows.length ? rows.map((t) => h('tr', {},
@@ -211,6 +257,7 @@ function render(next) {
   renderAgents(next);
   renderPositions(next);
   renderWatch(next);
+  renderOpportunities(next);
   renderTrades(next);
   renderLog(next);
   renderSources(next);

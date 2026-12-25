@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import { hype, rug, scoutIntake } from '../public/engine/agents.js';
 import { depthUsd, simulateBuy, simulateSell } from '../public/engine/amm.js';
 import { DEFAULT_CONFIG, sanitizeConfig } from '../public/engine/config.js';
-import { Engine } from '../public/engine/engine.js';
+import { Engine, migrateState, STATE_VERSION } from '../public/engine/engine.js';
 import { parseRugReport, SourceError } from '../public/engine/market.js';
 
 const SOL = 'So11111111111111111111111111111111111111112';
@@ -298,6 +298,69 @@ test('a pending buy is not replaced by a later candidate', async () => {
   s = await h.step(10);
   assert.deepEqual(s.positions.map((p) => p.pool).sort(), ['A', 'B']);
   assertBalanced(s);
+});
+
+test('a full book records a later passer as missed and does not buy it', async () => {
+  const h = harness();
+  await h.open();
+  h.engine.market.newPools = async () => [goodPool(h.now, { pool: 'P2', mint: 'M2', symbol: 'TWO' })];
+  h.engine.market.pools = async () => [
+    goodPool(h.now, h.pool),
+    goodPool(h.now, { pool: 'P2', mint: 'M2', symbol: 'TWO' }),
+  ];
+  h.engine.market.quotes = async (pools) => pools.map((pool) => ({
+    ...quoteAt(1, 40000, pool),
+    baseReserve: quoteAt(1, 40000, pool).baseReserve * (1 + (h.now - T0) / 1e9),
+  }));
+  const s = await h.step(8);
+  assert.equal(s.positions.length, 1);
+  assert.equal(s.positions[0].mint, 'MINT');
+  const missed = s.opportunities.find((o) => o.mint === 'M2');
+  assert.ok(missed);
+  assert.equal(missed.outcome, 'missed');
+  assert.match(missed.missReason, /持倉已滿/);
+  assert.equal(s.order, null);
+});
+
+test('opportunity follow-up uses later quotes for high, low and fee-aware pnl', async () => {
+  const h = harness();
+  await h.open();
+  const first = h.engine.state.opportunities[0];
+  assert.equal(first.outcome, 'bought');
+  h.quote = quoteAt(1.4);
+  await h.step(2);
+  h.quote = quoteAt(0.9);
+  const s = await h.step(2);
+  const follow = s.opportunities[0].follow;
+  assert.ok(follow.highPrice >= 1.4);
+  assert.ok(follow.lowPrice <= 0.9);
+  assert.ok(follow.tokens > 0);
+  assert.ok(follow.pnlUsd < 0, 'selling after the drop must lose fees and the price decline');
+});
+
+test('a version-1 save keeps trades and gains an empty opportunity list', () => {
+  const legacy = {
+    version: 1,
+    config: DEFAULT_CONFIG,
+    running: true,
+    startedAt: T0,
+    lastEvaluateAt: T0 + 1000,
+    cash: 88,
+    equity: 88,
+    positions: [],
+    trades: [{ symbol: 'OLD', pnlUsd: -2 }],
+    seen: ['abc'],
+  };
+  const migrated = migrateState(legacy);
+  assert.equal(migrated.version, STATE_VERSION);
+  assert.equal(migrated.cash, 88);
+  assert.equal(migrated.trades[0].symbol, 'OLD');
+  assert.deepEqual(migrated.opportunities, []);
+  const engine = new Engine({ market: {}, saved: legacy, clock: () => T0 });
+  assert.equal(engine.state.version, STATE_VERSION);
+  assert.equal(engine.state.trades.length, 1);
+  assert.equal(engine.state.running, true);
+  assert.deepEqual(engine.snapshot().opportunities, []);
 });
 
 test('a GeckoTerminal failure without a status backs off like a rate limit', async () => {

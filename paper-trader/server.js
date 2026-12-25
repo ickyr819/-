@@ -112,6 +112,9 @@ server.on('error', (err) => {
 
 server.listen(PORT, HOST, () => {
   if (process.argv.includes('--start')) runner.command({ type: 'start' });
+  else if (runner.engine.state.running) {
+    console.log('上次仍在掃描，已自動繼續。');
+  }
   console.log(`模擬交易已啟動：http://localhost:${PORT}`);
 });
 

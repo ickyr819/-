@@ -60,6 +60,7 @@ button.danger { color: var(--down); }
 
 .banner { margin-bottom: 14px; }
 .banner { background: light-dark(#fff3d9, #33290f); color: light-dark(#6b4500, #f0cf8c); border-radius: var(--radius); padding-block: 10px; max-width: 1280px; }
+.run-meta { max-width: 1320px; margin: -6px auto 14px; padding-inline: 20px; font-size: 13px; }
 
 main {
   display: grid; gap: 14px;
@@ -72,6 +73,7 @@ main {
 .funnel { grid-column: 1 / -1; }
 .position { grid-column: span 5; }
 .watch { grid-column: span 7; }
+.opportunities { grid-column: 1 / -1; }
 .trades { grid-column: span 7; }
 .feed { grid-column: span 5; }
 
@@ -158,12 +160,12 @@ input:invalid { border-color: var(--down); }
 .spacer { flex: 1; }
 
 @media (max-width: 1000px) {
-  .equity, .stats, .position, .watch, .trades, .feed { grid-column: 1 / -1; }
+  .equity, .stats, .position, .watch, .opportunities, .trades, .feed { grid-column: 1 / -1; }
   #agents { grid-template-columns: repeat(3, minmax(0, 1fr)); }
   .stats dl { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 9px 28px; }
 }
 @media (max-width: 600px) {
-  .top, main, footer, .banner { padding-inline: 12px; }
+  .top, main, footer, .banner, .run-meta { padding-inline: 12px; }
   .panel { padding: 13px; }
   .actions { width: 100%; }
   .status { margin-right: auto; }
@@ -172,4 +174,7 @@ input:invalid { border-color: var(--down); }
   .levels { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .equity-value { font-size: 32px; }
   .equity-head { flex-direction: column; gap: 4px; }
+  .opportunities table { table-layout: fixed; }
+  .opportunities th, .opportunities td { white-space: normal; overflow-wrap: anywhere; }
+  .opportunities td.n { white-space: nowrap; }
 }

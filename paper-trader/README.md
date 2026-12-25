@@ -13,9 +13,9 @@ cd paper-trader
 npm start
 ```
 
-打開 http://localhost:4178 ，按「開始」。紀錄存在 `data/state.json`，重新啟動會接續。
+打開 http://localhost:4178 ，按「開始」。紀錄存在 `data/state.json`，重新啟動會接續。若上次仍在掃描，伺服器會自動繼續，不必再按一次。
 
-要整晚執行，電腦不能睡眠。macOS 可以用：
+要 24 小時執行，請用上面的 Node 伺服器，並讓電腦保持喚醒。瀏覽器分頁模式會在關閉分頁後停止，不適合整晚掃描。macOS 可以用：
 
 ```bash
 caffeinate -i node server.js --start
@@ -37,6 +37,8 @@ caffeinate -i node server.js --start
 | 離場 | 停損、漲多先賣一半、移動停利、時間到出場、流動性流失緊急出場 |
 
 資料來源是 GeckoTerminal（新池與交易者人數）、DexScreener（報價與池子存量）和 RugCheck（合約與持有者）。
+
+通過偵察、熱度、防跑路、大戶四關的幣會寫進「機會紀錄」。風控核准就標記為已模擬買入；若因持倉已滿、冷靜期、單日虧損上限或資金不足而沒買，會記下錯過原因。每筆機會再用 DexScreener 報價追蹤約 60 分鐘，並用同一套手續費與滑價模型估算若買入後的結果。
 
 ## 如何避免假獲利
 

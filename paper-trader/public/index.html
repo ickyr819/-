@@ -20,6 +20,7 @@
       <button id="toggle" type="button" class="primary" disabled>載入中</button>
     </div>
   </header>
+  <p id="run-meta" class="run-meta muted"></p>
 
   <p id="banner" class="banner" hidden></p>
 
@@ -60,6 +61,17 @@
       <div class="scroll"><table>
         <thead><tr><th>代幣</th><th class="n">流動性</th><th class="n">5 分鐘</th><th class="n">開池</th><th>關卡</th><th>卡在哪裡</th></tr></thead>
         <tbody id="watch"></tbody>
+      </table></div>
+    </section>
+
+    <section class="panel opportunities" aria-labelledby="opportunities-title">
+      <div class="panel-head">
+        <h2 id="opportunities-title">機會紀錄</h2>
+        <span id="opportunity-count" class="muted"></span>
+      </div>
+      <div class="scroll"><table>
+        <thead><tr><th>時間</th><th>代幣</th><th>結果</th><th>原因</th><th class="n">追蹤損益</th></tr></thead>
+        <tbody id="opportunities"></tbody>
       </table></div>
     </section>
 

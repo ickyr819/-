@@ -10,7 +10,8 @@ const PUBLIC = join(ROOT, 'public');
 const DATA_DIR = process.env.DATA_DIR || join(ROOT, 'data');
 const STATE_FILE = join(DATA_DIR, 'state.json');
 const PORT = Number(process.env.PORT) || 4178;
-const HOST = '127.0.0.1';
+const published = Boolean(process.env.CURSOR_APP_ID) || process.env.NODE_ENV === 'production';
+const HOST = process.env.HOST || (published ? '0.0.0.0' : '127.0.0.1');
 
 const TYPES = {
   '.html': 'text/html; charset=utf-8',
@@ -80,7 +81,7 @@ const allowedHosts = new Set([`127.0.0.1:${PORT}`, `localhost:${PORT}`]);
 const server = createServer(async (req, res) => {
   // The Host check stops DNS rebinding; the JSON content type forces a CORS
   // preflight, so other sites open in the same browser cannot send commands.
-  if (!allowedHosts.has(req.headers.host)) return sendJson(res, 403, { error: 'forbidden' });
+  if (!published && !allowedHosts.has(req.headers.host)) return sendJson(res, 403, { error: 'forbidden' });
   let pathname;
   try {
     pathname = decodeURIComponent(new URL(req.url, 'http://localhost').pathname);
@@ -128,11 +129,11 @@ server.on('error', (err) => {
 });
 
 server.listen(PORT, HOST, () => {
-  if (process.argv.includes('--start')) runner.command({ type: 'start' });
+  if (published || process.argv.includes('--start')) runner.command({ type: 'start' });
   else if (runner.engine.state.running) {
     console.log('上次仍在掃描，已自動繼續。');
   }
-  console.log(`模擬交易已啟動：http://localhost:${PORT}`);
+  console.log(`模擬交易已啟動：http://${HOST}:${PORT}`);
 });
 
 for (const signal of ['SIGINT', 'SIGTERM']) {

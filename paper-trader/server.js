@@ -3,6 +3,7 @@ import { readFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { dirname, extname, join, normalize, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { ASSETS } from './assets.js';
 import { loadState, saveState } from './db.js';
 import { createRunner } from './engine/runner.js';
 
@@ -65,7 +66,16 @@ async function readBody(req) {
   return JSON.parse(raw);
 }
 
+function sendAsset(res, pathname, body) {
+  res.writeHead(200, {
+    'content-type': TYPES[extname(pathname === '/' ? 'index.html' : pathname)] ?? 'application/octet-stream',
+    'cache-control': 'no-cache',
+  });
+  res.end(body);
+}
+
 async function serveFile(pathname, res) {
+  if (ASSETS[pathname]) return sendAsset(res, pathname, ASSETS[pathname]);
   const engineRequest = pathname === '/engine' || pathname.startsWith('/engine/');
   const root = engineRequest ? ENGINE : SITE;
   const relative = engineRequest
@@ -75,11 +85,7 @@ async function serveFile(pathname, res) {
   if (!path.startsWith(root + sep)) return sendJson(res, 404, { error: 'not found' });
   try {
     const body = await readFile(path);
-    res.writeHead(200, {
-      'content-type': TYPES[extname(path)] ?? 'application/octet-stream',
-      'cache-control': 'no-cache',
-    });
-    return res.end(body);
+    return sendAsset(res, path, body);
   } catch {
     return sendJson(res, 404, { error: 'not found' });
   }

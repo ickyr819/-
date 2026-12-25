@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { hype, rug, scoutIntake, whale } from '../public/engine/agents.js';
-import { simulateBuy, simulateSell } from '../public/engine/amm.js';
-import { DEFAULT_CONFIG, sanitizeConfig } from '../public/engine/config.js';
-import { Engine, migrateState, STATE_VERSION } from '../public/engine/engine.js';
-import { parseChartQuote, parseQuote, parseScreenerQuote, sessionFromClock, SourceError } from '../public/engine/market.js';
+import { hype, rug, scoutIntake, whale } from '../engine/agents.js';
+import { simulateBuy, simulateSell } from '../engine/amm.js';
+import { DEFAULT_CONFIG, sanitizeConfig } from '../engine/config.js';
+import { Engine, migrateState, STATE_VERSION } from '../engine/engine.js';
+import { parseChartQuote, parseQuote, parseScreenerQuote, sessionFromClock, SourceError } from '../engine/market.js';
 
 const T0 = Date.UTC(2026, 0, 15, 15, 0, 0); // 10:00 America/New_York
 const cfg = DEFAULT_CONFIG;

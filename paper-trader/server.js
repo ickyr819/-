@@ -4,10 +4,11 @@ import { createServer } from 'node:http';
 import { extname, join, normalize, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { loadState, saveState } from './db.js';
-import { createRunner } from './public/engine/runner.js';
+import { createRunner } from './engine/runner.js';
 
 const ROOT = fileURLToPath(new URL('.', import.meta.url));
 const PUBLIC = join(ROOT, 'public');
+const ENGINE = join(ROOT, 'engine');
 const DATA_DIR = process.env.DATA_DIR || join(ROOT, 'data');
 const STATE_FILE = join(DATA_DIR, 'state.json');
 const PORT = Number(process.env.PORT) || 4178;
@@ -56,8 +57,13 @@ async function readBody(req) {
 }
 
 async function serveFile(pathname, res) {
-  const path = normalize(join(PUBLIC, pathname === '/' ? 'index.html' : pathname));
-  if (!path.startsWith(PUBLIC + sep)) return sendJson(res, 404, { error: 'not found' });
+  const engineRequest = pathname === '/engine' || pathname.startsWith('/engine/');
+  const root = engineRequest ? ENGINE : PUBLIC;
+  const relative = engineRequest
+    ? pathname.slice('/engine/'.length)
+    : (pathname === '/' ? 'index.html' : pathname.replace(/^\//, ''));
+  const path = normalize(join(root, relative));
+  if (!path.startsWith(root + sep)) return sendJson(res, 404, { error: 'not found' });
   try {
     const body = await readFile(path);
     res.writeHead(200, {

@@ -7,7 +7,7 @@
   "engines": { "node": ">=20" },
   "scripts": {
     "start": "node server.js",
-    "build": "node --check server.js && node --check db.js && node scripts/migrate.mjs",
+    "build": "node --check server.js && node --check db.js && node --check engine/runner.js && node scripts/migrate.mjs",
     "test": "node --test"
   },
   "dependencies": {

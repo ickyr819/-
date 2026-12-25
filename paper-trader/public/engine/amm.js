@@ -1,49 +1,49 @@
 /**
- * Fill model: constant-product pool (x * y = k).
- *
- * Proceeds are bounded by what is actually in the pool, so a quoted price that
- * nobody could sell at never turns into paper profit.
+ * Stock fill model: pay the last price plus a fixed slippage, and a commission.
+ * There is no pool inventory, so proceeds are shares times the slipped price.
  */
 
-/** Usable depth in USD: the thinner side of the pool. */
 export function depthUsd(quote) {
-  if (!quote || !(quote.priceUsd > 0) || !(quote.priceNative > 0)) return 0;
-  const quoteSide = quote.quoteReserve * (quote.priceUsd / quote.priceNative);
-  const baseSide = quote.baseReserve * quote.priceUsd;
-  const depth = Math.min(quoteSide, baseSide);
+  const depth = Number(quote?.liquidityUsd);
   return Number.isFinite(depth) && depth > 0 ? depth : 0;
 }
 
+function slipRate(cfg) {
+  return Math.max(0, Number(cfg.slippagePct) || 0) / 100;
+}
+
 /** Spend `usd` in total, fees included. */
-export function simulateBuy(usd, quote, { poolFeePct, networkFeeUsd }) {
-  const depth = depthUsd(quote);
-  const net = usd - networkFeeUsd;
-  if (depth <= 0 || net <= 0) return null;
-  const poolFee = net * (poolFeePct / 100);
-  const swapped = net - poolFee;
-  const mid = swapped / quote.priceUsd;
-  const tokens = mid * (depth / (depth + swapped));
+export function simulateBuy(usd, quote, cfg) {
+  if (!quote || !(quote.priceUsd > 0)) return null;
+  const commission = usd * ((cfg.poolFeePct || 0) / 100) + (cfg.networkFeeUsd || 0);
+  const net = usd - commission;
+  if (net <= 0) return null;
+  const slip = slipRate(cfg);
+  const price = quote.priceUsd * (1 + slip);
+  const tokens = net / price;
   return {
     tokens,
     spentUsd: usd,
-    feesUsd: poolFee + networkFeeUsd,
-    slippageUsd: (mid - tokens) * quote.priceUsd,
-    impactPct: (1 - tokens / mid) * 100,
+    feesUsd: commission,
+    slippageUsd: tokens * quote.priceUsd * slip,
+    impactPct: slip * 100,
     price: usd / tokens,
   };
 }
 
-export function simulateSell(tokens, quote, { poolFeePct, networkFeeUsd }) {
-  const depth = depthUsd(quote);
-  const mid = depth > 0 ? tokens * quote.priceUsd : 0;
-  const gross = mid > 0 ? mid * (depth / (depth + mid)) : 0;
-  const poolFee = gross * (poolFeePct / 100);
-  const beforeNetwork = gross - poolFee;
-  const networkFee = Math.min(networkFeeUsd, beforeNetwork);
+export function simulateSell(tokens, quote, cfg) {
+  if (!quote || !(quote.priceUsd > 0) || !(tokens > 0)) {
+    return { receivedUsd: 0, feesUsd: 0, slippageUsd: 0, impactPct: 100 };
+  }
+  const slip = slipRate(cfg);
+  const mid = tokens * quote.priceUsd;
+  const slipped = mid * (1 - slip);
+  const commission = slipped * ((cfg.poolFeePct || 0) / 100) + (cfg.networkFeeUsd || 0);
+  const fee = Math.min(commission, slipped);
   return {
-    receivedUsd: beforeNetwork - networkFee,
-    feesUsd: poolFee + networkFee,
-    slippageUsd: mid - gross,
-    impactPct: mid > 0 ? (1 - gross / mid) * 100 : 100,
+    receivedUsd: slipped - fee,
+    feesUsd: fee,
+    slippageUsd: mid - slipped,
+    impactPct: slip * 100,
   };
 }

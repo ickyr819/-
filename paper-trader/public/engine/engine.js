@@ -2,21 +2,20 @@ import { AGENTS, exit, hype, risk, rug, scout, scoutIntake, whale } from './agen
 import { depthUsd, simulateBuy, simulateSell } from './amm.js';
 import { DEFAULT_CONFIG, sanitizeConfig } from './config.js';
 
-export const STATE_VERSION = 2;
-const LEGACY_STATE_VERSION = 1;
+export const STATE_VERSION = 3;
 
 const DISCOVER_MS = 60_000;
 const EVALUATE_MS = 30_000;
 const EQUITY_MS = 30_000;
-const PAGES_PER_SCAN = 3;
+const PAGES_PER_SCAN = 1;
 const BATCH = 30;
 const MAX_WATCH = 90;
 const MAX_REPORTS_PER_ROUND = 4;
 const REPORT_TTL_MS = 5 * 60_000;
 const ORDER_TTL_MS = 60_000;
-// DexScreener caches quotes for about 30 s, so an unchanged quote is a repeat until this has passed.
+// Yahoo quotes can repeat until the next print, so an unchanged quote is a repeat until this has passed.
 const QUOTE_CACHE_MS = 40_000;
-const MAX_FILL_DRIFT = 0.1;
+const MAX_FILL_DRIFT = 0.03;
 const GAP_MS = 120_000;
 const WRITE_OFF_MS = 10 * 60_000;
 const MAX_LOG = 300;
@@ -30,7 +29,7 @@ const MISS_PREFIXES = ['持倉已滿', '今日已虧', '虧損後冷靜', '剩�
 
 const FUNNEL = ['scout', 'hype', 'rug', 'whale', 'risk'];
 
-const quoteKey = (q) => `${q.priceUsd}|${q.baseReserve}|${q.quoteReserve}`;
+const quoteKey = (q) => `${q.priceUsd}|${q.volume ?? ''}|${q.quoteTime ?? ''}`;
 
 const signed = (n) => `${n >= 0 ? '+' : '-'}$${Math.abs(n).toFixed(2)}`;
 
@@ -72,13 +71,13 @@ export function freshState(config, now) {
     opportunities: [],
     lastScanOkAt: 0,
     runStartedAt: 0,
+    session: { open: false, flatten: true, label: '休市' },
   };
 }
 
-/** Accepts current saves and version-1 saves, filling fields added later. */
+/** Accepts only current US-stock saves. Older Solana records start fresh. */
 export function migrateState(saved) {
-  if (!saved || !Array.isArray(saved.positions)) return null;
-  if (saved.version !== STATE_VERSION && saved.version !== LEGACY_STATE_VERSION) return null;
+  if (!saved || saved.version !== STATE_VERSION || !Array.isArray(saved.positions)) return null;
   return {
     ...saved,
     version: STATE_VERSION,
@@ -87,6 +86,7 @@ export function migrateState(saved) {
     lastScanOkAt: saved.lastScanOkAt || saved.lastEvaluateAt || 0,
     runStartedAt: saved.runStartedAt || (saved.running ? saved.startedAt : 0),
     seen: Array.isArray(saved.seen) ? saved.seen : [],
+    session: saved.session ?? { open: false, flatten: true, label: '休市' },
   };
 }
 
@@ -160,15 +160,32 @@ export class Engine {
       this.log('exit', 'warn', `程式中斷了 ${Math.round((now - s.lastStepAt) / 60000)} 分鐘，期間沒有執行停損`);
     }
     this.rollDay(now);
+    await this.refreshSession();
     await this.managePositions();
     this.markEquity();
     s.lastStepAt = this.clock();
+  }
+
+  async refreshSession() {
+    const session = this.market.session
+      ? await this.request('yahoo', () => this.market.session(this.clock()))
+      : { open: true, flatten: false, label: '盤中' };
+    if (session) {
+      this.state.session = session;
+      this.state.lastScanOkAt = this.clock();
+    }
+    return this.state.session;
   }
 
   async scan() {
     const s = this.state;
     if (!s.running) return;
     const now = this.clock();
+    const session = await this.refreshSession();
+    if (!session?.open) {
+      this.note('scout', `美股${session?.label ?? '休市'}，等待開盤後再掃描`);
+      return;
+    }
     if (now - s.lastDiscoverAt >= DISCOVER_MS) {
       s.lastDiscoverAt = now;
       s.scanPage = 1;
@@ -194,8 +211,7 @@ export class Engine {
       health.ok = false;
       health.fails += 1;
       health.error = describeFailure(err);
-      // GeckoTerminal's 429 has no CORS headers, so a browser reports it as a network failure.
-      const throttled = err?.status === 429 || (source === 'gecko' && !err?.status);
+      const throttled = err?.status === 429 || (source === 'yahoo' && !err?.status);
       const backoff = throttled ? 30_000 * Math.min(2, health.fails) : Math.min(60_000, 5_000 * 2 ** (health.fails - 1));
       health.retryAt = this.clock() + backoff;
       return undefined;
@@ -207,7 +223,7 @@ export class Engine {
     const s = this.state;
     const page = s.scanPage;
     s.scanPage = page < PAGES_PER_SCAN ? page + 1 : 0;
-    const pools = await this.request('gecko', () => this.market.newPools(page));
+    const pools = await this.request('yahoo', () => this.market.newPools(page));
     if (!pools) {
       s.scanPage = 0;
       return;
@@ -230,11 +246,11 @@ export class Engine {
       this.addToWatch(p);
       added += 1;
     }
-    this.note('scout', `新掃描 ${scanned} 個幣，${added} 個進入觀察`);
+    this.note('scout', `新掃描 ${scanned} 檔股票，${added} 檔進入觀察`);
   }
 
   markSeen(mint) {
-    const key = mint.slice(0, 12);
+    const key = String(mint);
     if (this.seen.has(key)) return false;
     this.seen.add(key);
     this.state.seen.push(key);
@@ -268,7 +284,7 @@ export class Engine {
     const s = this.state;
     const addresses = Object.keys(s.watch);
     for (let i = 0; i < addresses.length; i += BATCH) {
-      const pools = await this.request('gecko', () => this.market.pools(addresses.slice(i, i + BATCH)));
+      const pools = await this.request('yahoo', () => this.market.pools(addresses.slice(i, i + BATCH)));
       if (!pools) break;
       s.lastScanOkAt = this.clock();
       for (const p of pools) {
@@ -298,20 +314,10 @@ export class Engine {
   async review(c, budget) {
     const cfg = this.state.config;
     c.verdicts = {};
-    if (!this.judge(c, 'scout', scout(c, cfg, this.clock(), c.peakLiquidityUsd))) return false;
+    if (!this.judge(c, 'scout', scout(c, cfg))) return false;
     if (!this.judge(c, 'hype', hype(c, cfg))) return false;
-
-    if (!c.report || this.clock() - c.reportAt > REPORT_TTL_MS) {
-      if (budget.reports <= 0) return this.judge(c, 'rug', { status: 'wait', reason: '排隊等待合約檢查' });
-      budget.reports -= 1;
-      const report = await this.request('rugcheck', () => this.market.rugReport(c.mint, c.pool));
-      if (!report) return this.judge(c, 'rug', { status: 'wait', reason: '暫時取不到合約報告' });
-      c.report = report;
-      // An unlisted pool is usually indexed within a minute, so do not cache that answer.
-      c.reportAt = report.lpLockedPct === null ? 0 : this.clock();
-    }
-    if (!this.judge(c, 'rug', rug(c.report, cfg))) return false;
-    if (!this.judge(c, 'whale', whale(c.report, cfg))) return false;
+    if (!this.judge(c, 'rug', rug(c, cfg))) return false;
+    if (!this.judge(c, 'whale', whale(c, cfg))) return false;
     this.recordOpportunity(c);
     return true;
   }
@@ -352,6 +358,7 @@ export class Engine {
       cooldownLeftMin,
       sizeUsd: Math.min(s.cash, s.equity * (s.config.positionPct / 100)),
       impactPct: 0,
+      marketOpen: Boolean(s.session?.open) && !s.session?.flatten,
     };
     const early = risk(ctx, s.config);
     if (early.status !== 'pass') {
@@ -360,7 +367,7 @@ export class Engine {
       return;
     }
 
-    const quotes = await this.request('dex', () => this.market.quotes([c.pool]));
+    const quotes = await this.request('yahoo', () => this.market.quotes([c.pool]));
     if (!s.running) return;
     const quote = quotes?.find((q) => q.pool === c.pool);
     const problem = this.quoteProblem(quote, c.priceUsd);
@@ -383,11 +390,10 @@ export class Engine {
     this.log('risk', 'info', `核准買入 ${c.symbol}，等待下一筆報價成交`, c.pool);
   }
 
-  /** GeckoTerminal can show stale liquidity for a drained pool, so entry needs both sources to agree. */
   quoteProblem(quote, referencePrice) {
-    if (!quote) return 'DexScreener 還沒有報價';
-    if (depthUsd(quote) * 2 < this.state.config.minLiquidityUsd * 0.8) return '兩個來源的流動性對不上';
-    if (Math.abs(quote.priceUsd / referencePrice - 1) > MAX_FILL_DRIFT) return '價格變動太快或兩個來源不一致';
+    if (!quote) return '還沒有這檔股票的報價';
+    if (depthUsd(quote) < this.state.config.minDollarVolumeUsd * 0.5) return '成交金額不足，暫不成交';
+    if (Math.abs(quote.priceUsd / referencePrice - 1) > MAX_FILL_DRIFT) return '價格變動太快';
     return null;
   }
 
@@ -415,11 +421,11 @@ export class Engine {
     this.followOpportunities(byPool);
   }
 
-  /** DexScreener accepts a handful of pairs per request; keep batches small. */
+  /** Keep quote batches small so a long watchlist cannot stall a stop. */
   async fetchQuotes(pools) {
     const quotes = [];
     for (let i = 0; i < pools.length; i += QUOTE_BATCH) {
-      const batch = await this.request('dex', () => this.market.quotes(pools.slice(i, i + QUOTE_BATCH)));
+      const batch = await this.request('yahoo', () => this.market.quotes(pools.slice(i, i + QUOTE_BATCH)));
       if (!batch) return null;
       quotes.push(...batch);
     }
@@ -480,7 +486,11 @@ export class Engine {
     if (!quote || !(quote.priceUsd > 0)) {
       p.missingSince ||= now;
       if (now - p.missingSince >= WRITE_OFF_MS) {
-        this.closePosition(p, 'writeoff', '報價消失超過 10 分鐘，以歸零計算');
+        if (p.quote?.priceUsd > 0) {
+          this.fillSell(p, { fraction: 1, kind: 'writeoff', reason: '報價消失超過 10 分鐘，以最後可得價格平倉' }, p.quote);
+        } else {
+          this.closePosition(p, 'writeoff', '報價消失超過 10 分鐘，以歸零計算');
+        }
       }
       return;
     }
@@ -508,7 +518,7 @@ export class Engine {
     }
     p.valueUsd = simulateSell(p.tokens, quote, s.config).receivedUsd;
 
-    const signal = exit(p, quote, s.config, now);
+    const signal = exit(p, quote, s.config, now, s.session);
     if (signal) {
       p.pending = { ...signal, quoteKey: quoteKey(quote), at: now };
       this.note('exit', `${p.symbol}：${signal.reason}`);
@@ -571,8 +581,13 @@ export class Engine {
   }
 
   rollDay(now) {
-    const key = new Date(now).toDateString();
-    if (this.state.day.key !== key) this.state.day = { key, startEquity: this.state.equity };
+    const key = new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'America/New_York', year: 'numeric', month: '2-digit', day: '2-digit',
+    }).format(new Date(now));
+    if (this.state.day.key !== key) {
+      this.state.day = { key, startEquity: this.state.equity };
+      this.state.traded = [];
+    }
   }
 
   note(agent, text) {

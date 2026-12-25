@@ -34,15 +34,16 @@ function duration(ms) {
 }
 
 function tokenLink(item) {
-  const label = h('span', { class: 'sym', title: item.symbol }, item.symbol);
-  if (!/^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(item.pool)) return label;
-  return h('a', { href: `https://dexscreener.com/solana/${item.pool}`, target: '_blank', rel: 'noopener noreferrer' }, label);
+  const symbol = item.symbol || item.pool;
+  const label = h('span', { class: 'sym', title: item.name || symbol }, symbol);
+  if (!/^[A-Z][A-Z0-9.\-]{0,9}$/.test(symbol)) return label;
+  return h('a', { href: `https://finance.yahoo.com/quote/${encodeURIComponent(symbol)}`, target: '_blank', rel: 'noopener noreferrer' }, label);
 }
 
 // --- sections ------------------------------------------------------------
 
 function sourceSummary(s) {
-  const names = { gecko: 'GeckoTerminal', dex: 'DexScreener', rugcheck: 'RugCheck' };
+  const names = { yahoo: 'Yahoo Finance' };
   const bad = Object.entries(names).filter(([id]) => s.health[id] && !s.health[id].ok).map(([, name]) => name);
   return bad.length ? `資料來源異常：${bad.join('、')}` : '資料來源正常';
 }
@@ -61,6 +62,7 @@ function renderHeader(s) {
   const parts = [];
   if (s.running && s.runStartedAt) parts.push(`已連續執行 ${duration(now - s.runStartedAt)}`);
   parts.push(s.lastScanOkAt ? `上次成功掃描 ${clockTime(s.lastScanOkAt)}` : '尚未完成掃描');
+  parts.push(s.session?.label ? `美股${s.session.label}` : '美股時段未知');
   parts.push(sourceSummary(s));
   $('run-meta').textContent = parts.join('　');
 }
@@ -114,7 +116,7 @@ function renderStats(s) {
 }
 
 function renderAgents(s) {
-  $('scanned').textContent = `已掃描 ${s.stats.scanned.toLocaleString()} 個新幣`;
+  $('scanned').textContent = `已掃描 ${s.stats.scanned.toLocaleString()} 檔股票`;
   const bought = s.positions.length + s.trades.length;
   const order = [...FUNNEL, 'exit'];
   const data = order.map((id) => ({
@@ -140,8 +142,8 @@ function renderPositions(s) {
   renderInto($('positions'), data, () => {
     if (!s.positions.length) {
       const text = s.order ? `已核准買入 ${s.order.symbol}，等待下一筆報價成交。`
-        : s.running ? '目前空手。大多數新幣都過不了關卡，等上幾小時沒有交易是正常的。'
-          : '按「開始」後，系統會掃描 Solana 新開的池子，通過所有關卡才會用虛擬資金買入。';
+        : s.running ? '目前空手。休市時不會進場；開盤後要等漲幅與成交量同時達標。'
+          : '按「開始」後，系統會掃描美股漲幅與成交量，通過所有關卡才會用虛擬資金買入。';
       return h('p', { class: 'empty' }, text);
     }
     return s.positions.map((p) => holding(p, s.config));
@@ -159,7 +161,7 @@ function holding(p, cfg) {
     p.tookProfit ? ['已收回', money(p.receivedUsd)] : ['停利價', price(p.entryPrice * (1 + cfg.takeProfitPct / 100))],
     ['投入', money(p.spentUsd)],
     ['現在可賣', money(p.valueUsd)],
-    ['池子流動性', compact(p.quote.liquidityUsd)],
+    ['成交金額', compact(p.quote.liquidityUsd)],
     ['已持有', duration((state?.lastStepAt ?? p.openedAt) - p.openedAt)],
   ];
   return h('div', { class: 'holding' },
@@ -167,7 +169,7 @@ function holding(p, cfg) {
       h('strong', {}, tokenLink(p)),
       h('strong', { class: tone(pnl) }, `${signedMoney(pnl)}（${signedPct((pnl / p.spentUsd) * 100)}）`)),
     h('div', { class: 'chart small' }, lineChart(p.prices, { base: p.entryPrice, format: price })),
-    p.missingSince ? h('p', { class: 'down' }, '暫時查不到這個池子的報價') : null,
+    p.missingSince ? h('p', { class: 'down' }, '暫時查不到這檔股票的報價') : null,
     h('dl', { class: 'levels' }, levels.map(([k, v]) => h('div', {}, h('dt', {}, k), h('dd', {}, v)))));
 }
 
@@ -175,8 +177,8 @@ function renderWatch(s) {
   const rows = Object.values(s.watch).map((c) => {
     const stuck = FUNNEL.find((id) => c.verdicts[id] && c.verdicts[id].status !== 'pass');
     return {
-      pool: c.pool, symbol: c.symbol, liquidity: c.liquidityUsd, change: c.change5m,
-      age: Math.max(0, Math.floor((c.updatedAt - c.createdAt) / 60000)),
+      pool: c.pool, symbol: c.symbol, name: c.name, liquidity: c.liquidityUsd, change: c.changePct ?? c.change5m,
+      relVol: c.relVol ?? 0,
       gates: FUNNEL.map((id) => c.verdicts[id]?.status ?? ''),
       stuck: stuck ? `${AGENT_NAMES[stuck]}：${c.verdicts[stuck].reason}` : '等待檢查',
     };
@@ -187,11 +189,11 @@ function renderWatch(s) {
     h('td', {}, tokenLink(r)),
     h('td', { class: 'n' }, compact(r.liquidity)),
     h('td', { class: `n ${tone(r.change)}` }, signedPct(r.change)),
-    h('td', { class: 'n' }, `${r.age} 分`),
+    h('td', { class: 'n' }, `${(r.relVol || 0).toFixed(1)}x`),
     h('td', {}, h('span', { class: 'gates', role: 'img', 'aria-label': `通過 ${r.gates.filter((g) => g === 'pass').length} 關，共 5 關` },
       r.gates.map((g, i) => h('i', { class: g, title: AGENT_NAMES[FUNNEL[i]] })))),
     h('td', { class: 'wrap muted' }, r.stuck)))
-    : h('tr', {}, h('td', { colspan: 6, class: 'wrap' }, h('p', { class: 'empty' }, s.running ? '正在等第一批符合條件的池子。' : '開始後會列出值得觀察的新幣。')))));
+    : h('tr', {}, h('td', { colspan: 6, class: 'wrap' }, h('p', { class: 'empty' }, s.running ? '正在等第一批符合條件的股票。休市時名單會是空的。' : '開始後會列出值得觀察的美股。')))));
 }
 
 function outcomeLabel(outcome) {
@@ -215,7 +217,7 @@ function renderOpportunities(s) {
       h('td', {}, outcomeLabel(o.outcome)),
       h('td', { class: 'wrap muted' }, reason),
       h('td', { class: `n ${pnl == null ? 'muted' : tone(pnl)}` }, pnlText));
-  }) : h('tr', {}, h('td', { colspan: 5, class: 'wrap' }, h('p', { class: 'empty' }, s.running ? '通過前四關的新幣會記在這裡，並追蹤後續走勢。' : '開始後會把找到的機會記在這裡。')))));
+  }) : h('tr', {}, h('td', { colspan: 5, class: 'wrap' }, h('p', { class: 'empty' }, s.running ? '通過前四關的股票會記在這裡，並追蹤後續走勢。' : '開始後會把找到的機會記在這裡。')))));
 }
 
 function renderTrades(s) {
@@ -239,7 +241,7 @@ function renderLog(s) {
 }
 
 function renderSources(s) {
-  const names = { gecko: 'GeckoTerminal', dex: 'DexScreener', rugcheck: 'RugCheck' };
+  const names = { yahoo: 'Yahoo Finance' };
   const parts = Object.entries(names).map(([id, name]) => {
     const source = s.health[id];
     const text = !source ? '尚未使用' : source.ok ? '正常' : `異常（${source.error}）`;
@@ -266,9 +268,9 @@ function render(next) {
 // --- settings ------------------------------------------------------------
 
 const PRESET_LABELS = {
-  strict: ['嚴格', '流動性 3 萬美元以上才考慮，交易次數會很少。'],
-  standard: ['標準', 'LP 必須鎖定九成以上，過濾掉多數高風險的新幣。'],
-  loose: ['寬鬆', '不要求鎖定 LP，交易較多，也更容易碰到跑路。適合觀察風險。'],
+  strict: ['嚴格', '只看大型股、漲幅與量能都明顯放大的標的，交易次數會很少。'],
+  standard: ['標準', '股價 5 美元以上、市值 20 億美元以上，並要求漲幅與相對成交量同時達標。'],
+  loose: ['寬鬆', '門檻較低，機會較多，也比較容易追到一日行情的尾段。'],
 };
 
 const FIELD_GROUPS = [
@@ -282,11 +284,13 @@ const FIELD_GROUPS = [
     ['trailingPct', '剩餘部位回落多少出清', '%'], ['maxHoldMin', '最長持有', '分'],
   ]],
   ['篩選', [
-    ['minLiquidityUsd', '最低流動性', 'USD'], ['minAgeMin', '開池至少', '分'],
-    ['minTraders5m', '5 分鐘交易者', '人'], ['minLpLockedPct', 'LP 鎖定至少', '%'],
-    ['maxTop10Pct', '前十大持有上限', '%'], ['maxHolderPct', '單一持有上限', '%'],
+    ['minPriceUsd', '最低股價', 'USD'], ['minMarketCapUsd', '最低市值', 'USD'],
+    ['minDollarVolumeUsd', '最低成交金額', 'USD'], ['minChangePct', '最低漲幅', '%'],
+    ['maxChangePct', '最高漲幅', '%'], ['minRelVol', '最低相對成交量', '倍'],
   ]],
-  ['成本', [['poolFeePct', '每次交易手續費', '%'], ['networkFeeUsd', '每次網路費', 'USD']]],
+  ['成本', [
+    ['slippagePct', '每次滑價', '%'], ['poolFeePct', '佣金比例', '%'], ['networkFeeUsd', '每筆固定費用', 'USD'],
+  ]],
 ];
 
 const dialog = $('settings');

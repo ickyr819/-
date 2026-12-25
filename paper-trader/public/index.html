@@ -4,14 +4,14 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light dark">
-  <title>模擬夜盤</title>
+  <title>美股模擬掃描</title>
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%231d2b2a'/%3E%3Cpath d='M6 21l6-7 5 4 9-10' fill='none' stroke='%2363d3a6' stroke-width='3' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
   <link rel="stylesheet" href="./style.css">
 </head>
 <body>
   <header class="top">
     <div class="brand">
-      <h1>模擬夜盤</h1>
+      <h1>美股模擬掃描</h1>
       <span class="tag">虛擬資金，不會真的下單</span>
     </div>
     <div class="actions">
@@ -59,7 +59,7 @@
         <span id="watch-count" class="muted"></span>
       </div>
       <div class="scroll"><table>
-        <thead><tr><th>代幣</th><th class="n">流動性</th><th class="n">5 分鐘</th><th class="n">開池</th><th>關卡</th><th>卡在哪裡</th></tr></thead>
+        <thead><tr><th>代號</th><th class="n">成交金額</th><th class="n">今日漲跌</th><th class="n">相對量</th><th>關卡</th><th>卡在哪裡</th></tr></thead>
         <tbody id="watch"></tbody>
       </table></div>
     </section>
@@ -70,7 +70,7 @@
         <span id="opportunity-count" class="muted"></span>
       </div>
       <div class="scroll"><table>
-        <thead><tr><th>時間</th><th>代幣</th><th>結果</th><th>原因</th><th class="n">追蹤損益</th></tr></thead>
+        <thead><tr><th>時間</th><th>代號</th><th>結果</th><th>原因</th><th class="n">追蹤損益</th></tr></thead>
         <tbody id="opportunities"></tbody>
       </table></div>
     </section>
@@ -78,7 +78,7 @@
     <section class="panel trades" aria-labelledby="trades-title">
       <div class="panel-head"><h2 id="trades-title">交易紀錄</h2></div>
       <div class="scroll"><table>
-        <thead><tr><th>代幣</th><th>平倉時間</th><th class="n">持有</th><th class="n">損益</th><th>出場原因</th></tr></thead>
+        <thead><tr><th>代號</th><th>平倉時間</th><th class="n">持有</th><th class="n">損益</th><th>出場原因</th></tr></thead>
         <tbody id="trades"></tbody>
       </table></div>
     </section>

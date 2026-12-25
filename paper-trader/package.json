@@ -2,7 +2,7 @@
   "name": "paper-trader",
   "version": "1.0.0",
   "private": true,
-  "description": "Solana 新幣模擬交易：真實行情、虛擬資金",
+  "description": "美股盤中動能模擬交易：真實行情、虛擬資金",
   "type": "module",
   "engines": { "node": ">=20" },
   "scripts": {

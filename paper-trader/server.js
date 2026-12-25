@@ -90,6 +90,23 @@ const server = createServer(async (req, res) => {
   if (pathname === '/api/state' && req.method === 'GET') {
     return sendJson(res, 200, runner.engine.snapshot());
   }
+  if (pathname === '/api/yahoo' && req.method === 'GET') {
+    const target = new URL(req.url, 'http://localhost').searchParams.get('url') ?? '';
+    if (!target.startsWith('https://query1.finance.yahoo.com/')) {
+      return sendJson(res, 400, { error: 'unsupported source' });
+    }
+    try {
+      const upstream = await fetch(target, {
+        headers: { accept: 'application/json', 'user-agent': 'Mozilla/5.0' },
+        signal: AbortSignal.timeout(12000),
+      });
+      const body = await upstream.text();
+      res.writeHead(upstream.status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
+      return res.end(body);
+    } catch {
+      return sendJson(res, 502, { error: 'yahoo unavailable' });
+    }
+  }
   if (pathname === '/api/command' && req.method === 'POST') {
     if (!req.headers['content-type']?.startsWith('application/json')) {
       return sendJson(res, 415, { error: 'expected JSON' });

@@ -154,7 +154,7 @@ legend { font-weight: 600; padding: 0; margin-bottom: 8px; }
 .field { display: flex; justify-content: space-between; align-items: center; gap: 10px; }
 .field span { min-width: 0; }
 .field .input { display: flex; align-items: center; gap: 6px; color: var(--muted); white-space: nowrap; }
-input { font: inherit; font-variant-numeric: tabular-nums; width: 92px; text-align: right; padding: 6px 8px; border: 1px solid var(--line); border-radius: 7px; background: var(--sunk); color: var(--ink); }
+input { font: inherit; font-variant-numeric: tabular-nums; width: 136px; text-align: right; padding: 6px 8px; border: 1px solid var(--line); border-radius: 7px; background: var(--sunk); color: var(--ink); }
 input:invalid { border-color: var(--down); }
 .dialog-actions { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-top: 4px; }
 .spacer { flex: 1; }

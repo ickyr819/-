@@ -1,6 +1,6 @@
-const GECKO = 'https://api.geckoterminal.com/api/v2/networks/solana';
-const DEX = 'https://api.dexscreener.com/latest/dex/pairs/solana';
-const RUGCHECK = 'https://api.rugcheck.xyz/v1/tokens';
+const YAHOO = 'https://query1.finance.yahoo.com';
+const SCREENER = `${YAHOO}/v1/finance/screener/predefined/saved`;
+const US_EXCHANGES = new Set(['NYQ', 'NMS', 'NGM', 'NCM', 'ASE', 'PCX', 'BTS', 'NYS']);
 
 export class SourceError extends Error {
   constructor(source, status, detail) {
@@ -10,11 +10,14 @@ export class SourceError extends Error {
   }
 }
 
+const inNode = typeof process !== 'undefined' && Boolean(process.versions?.node);
+
 async function getJson(source, url) {
+  const target = inNode ? url : `/api/yahoo?url=${encodeURIComponent(url)}`;
   let res;
   try {
-    res = await fetch(url, {
-      headers: { accept: 'application/json' },
+    res = await fetch(target, {
+      headers: { accept: 'application/json', 'user-agent': 'Mozilla/5.0' },
       cache: 'no-store',
       signal: AbortSignal.timeout(12000),
     });
@@ -34,84 +37,126 @@ const num = (v) => {
   return Number.isFinite(n) ? n : 0;
 };
 
-const stripNetwork = (id) => String(id ?? '').replace(/^solana_/, '');
-
-export function parseGeckoPool(raw) {
-  const a = raw.attributes;
-  const m5 = a.transactions?.m5 ?? {};
+export function parseScreenerQuote(raw) {
+  const price = num(raw.regularMarketPrice);
+  const volume = num(raw.regularMarketVolume);
+  const avg = num(raw.averageDailyVolume3Month) || num(raw.averageDailyVolume10Day);
+  const symbol = String(raw.symbol ?? '').toUpperCase();
   return {
-    pool: a.address,
-    mint: stripNetwork(raw.relationships?.base_token?.data?.id),
-    quoteMint: stripNetwork(raw.relationships?.quote_token?.data?.id),
-    dex: raw.relationships?.dex?.data?.id ?? 'unknown',
-    symbol: String(a.name ?? '?').split(' / ')[0].slice(0, 24),
-    createdAt: Date.parse(a.pool_created_at) || 0,
-    priceUsd: num(a.base_token_price_usd),
-    liquidityUsd: num(a.reserve_in_usd),
-    volume5m: num(a.volume_usd?.m5),
-    change5m: num(a.price_change_percentage?.m5),
-    change1h: num(a.price_change_percentage?.h1),
-    buys5m: num(m5.buys),
-    sells5m: num(m5.sells),
-    buyers5m: num(m5.buyers),
-    sellers5m: num(m5.sellers),
-    traders5m: num(m5.unique_traders) || Math.max(num(m5.buyers), num(m5.sellers)),
+    pool: symbol,
+    mint: symbol,
+    symbol,
+    name: String(raw.shortName || raw.longName || symbol).slice(0, 40),
+    dex: raw.exchange ?? 'unknown',
+    exchange: raw.exchange ?? 'unknown',
+    quoteType: raw.quoteType ?? '',
+    createdAt: (num(raw.regularMarketTime) || 0) * 1000,
+    priceUsd: price,
+    liquidityUsd: price * volume,
+    volume,
+    avgVolume: avg,
+    relVol: avg > 0 ? volume / avg : 0,
+    changePct: num(raw.regularMarketChangePercent),
+    change5m: num(raw.regularMarketChangePercent),
+    marketCapUsd: num(raw.marketCap),
+    dayHigh: num(raw.regularMarketDayHigh),
+    dayLow: num(raw.regularMarketDayLow),
+    marketState: raw.marketState ?? '',
+    quoteTime: (num(raw.regularMarketTime) || 0) * 1000,
   };
 }
 
-export function parseDexPair(raw) {
+export function parseChartQuote(raw) {
+  const meta = raw?.meta ?? {};
+  const price = num(meta.regularMarketPrice);
+  const volume = num(meta.regularMarketVolume);
+  const symbol = String(meta.symbol ?? '').toUpperCase();
   return {
-    pool: raw.pairAddress,
-    priceUsd: num(raw.priceUsd),
-    priceNative: num(raw.priceNative),
-    baseReserve: num(raw.liquidity?.base),
-    quoteReserve: num(raw.liquidity?.quote),
-    liquidityUsd: num(raw.liquidity?.usd),
+    pool: symbol,
+    priceUsd: price,
+    priceNative: price,
+    liquidityUsd: price * volume,
+    volume,
+    quoteTime: (num(meta.regularMarketTime) || 0) * 1000,
+    marketState: meta.marketState ?? '',
+    dayHigh: num(meta.regularMarketDayHigh),
+    dayLow: num(meta.regularMarketDayLow),
   };
 }
 
-export function parseRugReport(raw, pool) {
-  const known = raw.knownAccounts ?? {};
-  const isPool = (h) => known[h.owner]?.type === 'AMM' || known[h.address]?.type === 'AMM' || h.owner === pool;
-  const holders = (raw.topHolders ?? []).filter((h) => !isPool(h)).map((h) => num(h.pct));
-  const ext = raw.token_extensions ?? {};
-  const market = (raw.markets ?? []).find((m) => m.pubkey === pool);
-  return {
-    mintAuthority: Boolean(raw.mintAuthority),
-    freezeAuthority: Boolean(raw.freezeAuthority),
-    transferFeePct: num(raw.transferFee?.pct),
-    restricted: Boolean(ext.nonTransferable || ext.permanentDelegate || ext.transferHook
-      || ext.defaultAccountState || ext.pausableConfig),
-    rugged: Boolean(raw.rugged),
-    lpLockedPct: market ? num(market.lp?.lpLockedPct) : null,
-    maxHolderPct: Math.max(0, ...holders),
-    top10Pct: holders.slice(0, 10).reduce((a, b) => a + b, 0),
-    totalHolders: num(raw.totalHolders),
-    insiders: num(raw.graphInsidersDetected),
-  };
+export function nyMinutes(now) {
+  const parts = Object.fromEntries(new Intl.DateTimeFormat('en-US', {
+    timeZone: 'America/New_York', weekday: 'short', hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
+  }).formatToParts(new Date(now)).map((p) => [p.type, p.value]));
+  const weekday = parts.weekday;
+  const minutes = Number(parts.hour) * 60 + Number(parts.minute);
+  return { weekday, minutes };
+}
+
+function nyDate(now) {
+  return new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'America/New_York', year: 'numeric', month: '2-digit', day: '2-digit',
+  }).format(new Date(now));
+}
+
+export function sessionFromClock(now, { marketState = '', lastTradeAt = 0 } = {}) {
+  const { weekday, minutes } = nyMinutes(now);
+  const weekend = weekday === 'Sat' || weekday === 'Sun';
+  const regular = !weekend && minutes >= 9 * 60 + 30 && minutes < 16 * 60;
+  const stale = lastTradeAt > 0 && nyDate(lastTradeAt) !== nyDate(now);
+  const stateClosed = marketState && marketState !== 'REGULAR';
+  const open = regular && !stateClosed && !stale;
+  const flatten = !open || minutes >= 15 * 60 + 50;
+  let label = '休市';
+  if (open && flatten) label = '即將收盤';
+  else if (open) label = '盤中';
+  else if (!weekend && minutes >= 4 * 60 && minutes < 9 * 60 + 30) label = '盤前';
+  else if (!weekend && minutes >= 16 * 60 && minutes < 20 * 60) label = '盤後';
+  return { open, flatten, label, marketState: open ? 'REGULAR' : 'CLOSED' };
+}
+
+async function screener(id, count = 50) {
+  const url = `${SCREENER}?formatted=false&lang=en-US&region=US&scrIds=${id}&count=${count}`;
+  const body = await getJson('yahoo', url);
+  return (body.finance?.result?.[0]?.quotes ?? []).map(parseScreenerQuote)
+    .filter((q) => q.symbol && US_EXCHANGES.has(q.exchange));
+}
+
+async function chart(symbol) {
+  const url = `${YAHOO}/v8/finance/chart/${encodeURIComponent(symbol)}?interval=1m&range=1d&includePrePost=false`;
+  const body = await getJson('yahoo', url);
+  const result = body.chart?.result?.[0];
+  if (!result) return null;
+  return parseChartQuote(result);
 }
 
 export function createMarket() {
   return {
-    async newPools(page) {
-      const body = await getJson('gecko', `${GECKO}/new_pools?page=${page}`);
-      return (body.data ?? []).map(parseGeckoPool);
+    async newPools() {
+      const [gainers, actives] = await Promise.all([screener('day_gainers', 50), screener('most_actives', 25)]);
+      const bySymbol = new Map();
+      for (const row of [...gainers, ...actives]) bySymbol.set(row.symbol, row);
+      return [...bySymbol.values()];
     },
-    async pools(addresses) {
-      const body = await getJson('gecko', `${GECKO}/pools/multi/${addresses.join(',')}`);
-      return (body.data ?? []).map(parseGeckoPool);
+    async pools(symbols) {
+      const wanted = new Set(symbols);
+      const rows = await this.newPools();
+      return rows.filter((row) => wanted.has(row.symbol));
     },
-    async quotes(addresses) {
-      const body = await getJson('dex', `${DEX}/${addresses.join(',')}`);
-      return (body.pairs ?? []).map(parseDexPair);
+    async quotes(symbols) {
+      const out = [];
+      for (const symbol of symbols) {
+        const quote = await chart(symbol);
+        if (quote) out.push(quote);
+      }
+      return out;
     },
-    async rugReport(mint, pool) {
+    async session(now = Date.now()) {
       try {
-        return parseRugReport(await getJson('rugcheck', `${RUGCHECK}/${mint}/report`), pool);
-      } catch (err) {
-        // RugCheck answers 400/404 for tokens it has not indexed; that is not an outage.
-        if (err.status === 400 || err.status === 404) return null;
-        throw err;
+        const spy = await chart('SPY');
+        return sessionFromClock(now, { lastTradeAt: spy?.quoteTime || 0 });
+      } catch {
+        return sessionFromClock(now);
       }
     },
   };

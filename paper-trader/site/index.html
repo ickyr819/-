@@ -1,0 +1,185 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>美股模擬掃描與研究桌</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%231d2b2a'/%3E%3Cpath d='M6 21l6-7 5 4 9-10' fill='none' stroke='%2363d3a6' stroke-width='3' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="./style.css">
+</head>
+<body>
+  <header class="top">
+    <div class="brand">
+      <h1>美股模擬掃描</h1>
+      <span class="tag">虛擬資金，不會真的下單</span>
+    </div>
+    <div class="view-switch" role="tablist" aria-label="畫面">
+      <button id="view-scan" type="button" aria-pressed="true">模擬掃描</button>
+      <button id="view-desk" type="button" aria-pressed="false">研究桌</button>
+    </div>
+    <div class="actions">
+      <span id="status" class="status" role="status"></span>
+      <button id="settings-open" type="button">設定</button>
+      <button id="toggle" type="button" class="primary" disabled>載入中</button>
+    </div>
+  </header>
+  <p id="run-meta" class="run-meta muted"></p>
+
+  <p id="banner" class="banner" hidden></p>
+
+  <main id="scan-view">
+    <section class="panel equity" aria-labelledby="equity-title">
+      <div class="equity-head">
+        <div>
+          <h2 id="equity-title">總資產（以現在能賣到的價格計算）</h2>
+          <p class="equity-value"><span id="equity">–</span> <span id="pnl" class="delta"></span></p>
+        </div>
+        <p id="chart-readout" class="muted"></p>
+      </div>
+      <div id="equity-chart" class="chart"></div>
+    </section>
+
+    <section class="panel stats" aria-label="績效">
+      <dl id="stats"></dl>
+    </section>
+
+    <section class="panel funnel" aria-labelledby="funnel-title">
+      <div class="panel-head">
+        <h2 id="funnel-title">篩選過程</h2>
+        <span id="scanned" class="muted"></span>
+      </div>
+      <ol id="agents"></ol>
+    </section>
+
+    <section class="panel position" aria-labelledby="position-title">
+      <div class="panel-head"><h2 id="position-title">目前持倉</h2></div>
+      <div id="positions"></div>
+    </section>
+
+    <section class="panel watch" aria-labelledby="watch-title">
+      <div class="panel-head">
+        <h2 id="watch-title">觀察名單</h2>
+        <span id="watch-count" class="muted"></span>
+      </div>
+      <div class="scroll"><table>
+        <thead><tr><th>代號</th><th class="n">成交金額</th><th class="n">今日漲跌</th><th class="n">相對量</th><th>關卡</th><th>卡在哪裡</th></tr></thead>
+        <tbody id="watch"></tbody>
+      </table></div>
+    </section>
+
+    <section class="panel opportunities" aria-labelledby="opportunities-title">
+      <div class="panel-head">
+        <h2 id="opportunities-title">機會紀錄</h2>
+        <span id="opportunity-count" class="muted"></span>
+      </div>
+      <div class="scroll"><table>
+        <thead><tr><th>時間</th><th>代號</th><th>結果</th><th>原因</th><th class="n">追蹤損益</th></tr></thead>
+        <tbody id="opportunities"></tbody>
+      </table></div>
+    </section>
+
+    <section class="panel trades" aria-labelledby="trades-title">
+      <div class="panel-head"><h2 id="trades-title">交易紀錄</h2></div>
+      <div class="scroll"><table>
+        <thead><tr><th>代號</th><th>平倉時間</th><th class="n">持有</th><th class="n">損益</th><th>出場原因</th></tr></thead>
+        <tbody id="trades"></tbody>
+      </table></div>
+    </section>
+
+    <section class="panel feed" aria-labelledby="feed-title">
+      <div class="panel-head"><h2 id="feed-title">決策紀錄</h2></div>
+      <ol id="log" class="scroll"></ol>
+    </section>
+  </main>
+
+  <section id="desk-view" class="desk" hidden>
+    <div class="desk-toolbar">
+      <div class="segmented">
+        <button type="button" data-market="台股" aria-pressed="true">台股</button>
+        <button type="button" data-market="美股" aria-pressed="false">美股</button>
+      </div>
+      <form id="desk-search">
+        <input id="desk-query" type="search" maxlength="24" placeholder="股票代碼或名稱" aria-label="股票代碼或名稱">
+        <button type="submit" class="primary">查詢</button>
+      </form>
+    </div>
+    <p id="desk-error" class="banner" hidden></p>
+    <div class="desk-grid">
+      <aside class="panel">
+        <div class="panel-head"><h2>觀察清單</h2></div>
+        <div id="desk-watch" class="desk-watch"></div>
+      </aside>
+      <section class="panel desk-quote">
+        <div class="panel-head">
+          <div>
+            <h2 id="desk-name">台積電</h2>
+            <p id="desk-symbol" class="muted">2330.TW</p>
+          </div>
+          <button id="desk-save" type="button">加入觀察</button>
+        </div>
+        <p class="equity-value"><span id="desk-price">–</span> <span id="desk-change" class="delta"></span></p>
+        <p id="desk-tech" class="muted"></p>
+        <dl id="desk-stats" class="desk-stats"></dl>
+        <div class="panel-head">
+          <h2>價量</h2>
+          <div class="segmented">
+            <button type="button" data-range="5m" aria-pressed="false">5分</button>
+            <button type="button" data-range="15m" aria-pressed="false">15分</button>
+            <button type="button" data-range="1d" aria-pressed="true">日K</button>
+            <button type="button" data-range="1wk" aria-pressed="false">週K</button>
+            <button type="button" data-range="1mo" aria-pressed="false">月K</button>
+          </div>
+        </div>
+        <canvas id="desk-chart" class="desk-chart" width="640" height="280"></canvas>
+        <div class="panel-head"><h2>研究備註</h2><button id="desk-analyze" type="button">產生備註</button></div>
+        <p id="desk-analysis" class="muted">備註只整理已取得的價量與新聞，不是投資建議。</p>
+      </section>
+      <section class="panel">
+        <div class="panel-head"><h2>新聞</h2></div>
+        <ul id="desk-news" class="desk-list"></ul>
+        <div class="panel-head"><h2>財報</h2></div>
+        <ul id="desk-books" class="desk-list"></ul>
+      </section>
+      <section class="panel">
+        <div class="panel-head"><h2>市場快訊</h2></div>
+        <ul id="desk-flash" class="desk-list"></ul>
+        <div class="panel-head"><h2>漲幅榜</h2></div>
+        <ul id="desk-movers" class="desk-list"></ul>
+      </section>
+      <section class="panel" id="desk-flow-panel">
+        <div class="panel-head"><h2>市場資金</h2></div>
+        <p class="muted">上市熱門股當下五檔，委買減委賣。</p>
+        <ul id="desk-flow" class="desk-list"></ul>
+      </section>
+    </div>
+  </section>
+
+  <footer>
+    <span id="sources"></span>
+    <span>模擬結果不代表實盤績效，也不是投資建議。</span>
+  </footer>
+
+  <dialog id="settings" aria-labelledby="settings-title">
+    <form method="dialog" id="settings-form">
+      <h2 id="settings-title">設定</h2>
+      <fieldset class="presets">
+        <legend>篩選嚴格度</legend>
+        <div id="presets" class="segmented"></div>
+        <p id="preset-help" class="muted"></p>
+      </fieldset>
+      <div id="fields"></div>
+      <div class="dialog-actions">
+        <button type="button" id="reset" class="danger">清除紀錄並重新開始</button>
+        <span class="spacer"></span>
+        <button type="button" id="settings-cancel">取消</button>
+        <button type="submit" class="primary">儲存</button>
+      </div>
+    </form>
+  </dialog>
+
+  <noscript>需要開啟 JavaScript 才能執行。</noscript>
+  <script type="module" src="./app.js"></script>
+  <script type="module" src="./desk.js"></script>
+</body>
+</html>

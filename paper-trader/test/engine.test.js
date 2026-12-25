@@ -1,43 +1,41 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { hype, rug, scoutIntake } from '../public/engine/agents.js';
-import { depthUsd, simulateBuy, simulateSell } from '../public/engine/amm.js';
-import { DEFAULT_CONFIG, sanitizeConfig } from '../public/engine/config.js';
-import { Engine } from '../public/engine/engine.js';
-import { parseRugReport, SourceError } from '../public/engine/market.js';
+import { hype, rug, scoutIntake, whale } from '../engine/agents.js';
+import { simulateBuy, simulateSell } from '../engine/amm.js';
+import { DEFAULT_CONFIG, sanitizeConfig } from '../engine/config.js';
+import { Engine, migrateState, STATE_VERSION } from '../engine/engine.js';
+import { parseChartQuote, parseQuote, parseScreenerQuote, sessionFromClock, SourceError } from '../engine/market.js';
 
-const SOL = 'So11111111111111111111111111111111111111112';
-const T0 = Date.UTC(2026, 0, 15, 4, 0, 0);
+const T0 = Date.UTC(2026, 0, 15, 15, 0, 0); // 10:00 America/New_York
 const cfg = DEFAULT_CONFIG;
 
-const quoteAt = (price, liquidity = 40000, pool = 'POOL') => ({
-  pool, priceUsd: price, priceNative: price / 100,
-  baseReserve: liquidity / 2 / price, quoteReserve: liquidity / 2 / 100, liquidityUsd: liquidity,
+const quoteAt = (price, liquidity = 30_000_000, pool = 'TEST') => ({
+  pool, priceUsd: price, priceNative: price, liquidityUsd: liquidity,
+  volume: liquidity / price, quoteTime: 1,
 });
 
-const goodPool = (now, over = {}) => ({
-  pool: 'POOL', mint: 'MINT', quoteMint: SOL, dex: 'pumpswap', symbol: 'TEST',
-  createdAt: now - 10 * 60000, priceUsd: 1, liquidityUsd: 40000, volume5m: 9000,
-  change5m: 12, change1h: 30, buys5m: 120, sells5m: 60, buyers5m: 80, sellers5m: 40, traders5m: 100, ...over,
+const goodStock = (now, over = {}) => ({
+  pool: 'TEST', mint: 'TEST', symbol: 'TEST', name: 'Test Inc', dex: 'NMS', exchange: 'NMS',
+  quoteType: 'EQUITY', createdAt: now, priceUsd: 20, liquidityUsd: 40_000_000, volume: 2_000_000,
+  avgVolume: 800_000, relVol: 2.5, changePct: 6, change5m: 6, marketCapUsd: 5_000_000_000,
+  dayHigh: 20.2, dayLow: 18.8, marketState: 'REGULAR', quoteTime: now, ...over,
 });
-
-const goodReport = {
-  mintAuthority: false, freezeAuthority: false, transferFeePct: 0, restricted: false, rugged: false,
-  lpLockedPct: 100, maxHolderPct: 3, top10Pct: 18, totalHolders: 500, insiders: 0,
-};
 
 function harness(over = {}) {
-  const h = { now: T0, quote: quoteAt(1), pool: {}, report: goodReport, dexDown: false, cached: false, ticks: 0, ...over };
+  const h = {
+    now: T0, quote: quoteAt(20), pool: {}, dexDown: false, cached: false, ticks: 0,
+    session: { open: true, flatten: false, label: '盤中' }, ...over,
+  };
   const market = {
-    newPools: async (page) => (page === 1 ? [goodPool(h.now, h.pool)] : []),
-    pools: async () => [goodPool(h.now, h.pool)],
+    newPools: async () => [goodStock(h.now, h.pool)],
+    pools: async () => [goodStock(h.now, h.pool)],
     quotes: async () => {
-      if (h.dexDown) throw new SourceError('dex', 500);
+      if (h.dexDown) throw new SourceError('yahoo', 500);
       if (!h.quote) return [];
       if (!h.cached) h.ticks += 1;
-      return [{ ...h.quote, baseReserve: h.quote.baseReserve * (1 + h.ticks * 1e-9) }];
+      return [{ ...h.quote, volume: h.quote.volume + h.ticks, quoteTime: h.quote.quoteTime + h.ticks }];
     },
-    rugReport: async () => h.report,
+    session: async () => h.session,
   };
   h.engine = new Engine({ market, clock: () => h.now });
   h.engine.start();
@@ -59,82 +57,174 @@ function harness(over = {}) {
 const assertBalanced = (s) => {
   const realized = s.trades.reduce((sum, t) => sum + t.pnlUsd, 0);
   const open = s.positions.reduce((sum, p) => sum + p.receivedUsd - p.spentUsd, 0);
-  assert.ok(Math.abs(s.startingCash + realized + open - s.cash) < 1e-9, 'cash must equal start + pnl');
+  assert.ok(Math.abs(s.startingCash + realized + open - s.cash) < 1e-6, 'cash must equal start + pnl');
 };
 
-test('a round trip at an unchanged price loses fees and slippage', () => {
-  const q = quoteAt(1);
-  const buy = simulateBuy(100, q, cfg);
+test('a round trip at an unchanged price loses slippage', () => {
+  const q = quoteAt(20);
+  const buy = simulateBuy(2000, q, cfg);
   const sell = simulateSell(buy.tokens, q, cfg);
-  assert.ok(sell.receivedUsd < 97.5 && sell.receivedUsd > 96);
-});
-
-test('proceeds never exceed what is in the pool', () => {
-  const q = quoteAt(1000, 500);
-  assert.ok(simulateSell(1e9, q, cfg).receivedUsd < 250);
-  const drained = { ...quoteAt(1), quoteReserve: 0 };
-  assert.equal(depthUsd(drained), 0);
-  assert.equal(simulateSell(100, drained, cfg).receivedUsd, 0);
+  assert.ok(sell.receivedUsd < 2000);
+  assert.ok(sell.receivedUsd > 1996);
 });
 
 test('config input is clamped and unknown keys are dropped', () => {
-  const c = sanitizeConfig({ positionPct: 999, stopLossPct: 'abc', evil: 1, startingCashUsd: '500' });
+  const c = sanitizeConfig({ positionPct: 999, stopLossPct: 'abc', evil: 1, startingCashUsd: '5000' });
   assert.equal(c.positionPct, 100);
-  assert.equal(c.stopLossPct, 15);
-  assert.equal(c.startingCashUsd, 500);
+  assert.equal(c.stopLossPct, 2.5);
+  assert.equal(c.startingCashUsd, 5000);
   assert.equal('evil' in c, false);
-  assert.equal(sanitizeConfig({ minLiquidityUsd: 5000 }).preset, 'custom');
+  assert.equal(sanitizeConfig({ minPriceUsd: 8 }).preset, 'custom');
   assert.equal(sanitizeConfig({}).preset, 'standard');
 });
 
-test('bot-washed volume and unsellable tokens do not pass hype', () => {
-  assert.equal(hype(goodPool(T0), cfg).status, 'pass');
-  assert.equal(hype(goodPool(T0, { buys5m: 335, sells5m: 350, traders5m: 30 }), cfg).status, 'wait');
-  assert.equal(hype(goodPool(T0, { sellers5m: 0, sells5m: 0 }), cfg).status, 'wait');
+test('weak momentum and thin dollar volume do not pass', () => {
+  assert.equal(hype(goodStock(T0), cfg).status, 'pass');
+  assert.equal(hype(goodStock(T0, { changePct: 1 }), cfg).status, 'wait');
+  assert.equal(hype(goodStock(T0, { relVol: 1.1 }), cfg).status, 'wait');
+  assert.equal(rug(goodStock(T0, { liquidityUsd: 1_000_000 }), cfg).status, 'wait');
+  assert.equal(whale(goodStock(T0, { relVol: 15 }), cfg).status, 'wait');
 });
 
-test('dangerous contracts are rejected outright', () => {
-  for (const bad of [{ mintAuthority: true }, { freezeAuthority: true }, { restricted: true },
-    { transferFeePct: 5 }, { rugged: true }, { lpLockedPct: 0 }]) {
-    assert.equal(rug({ ...goodReport, ...bad }, cfg).status, 'reject', JSON.stringify(bad));
-  }
-  assert.equal(scoutIntake(goodPool(T0, { dex: 'pump-fun' }), cfg).status, 'reject');
+test('penny stocks and OTC names are rejected', () => {
+  assert.equal(scoutIntake(goodStock(T0, { priceUsd: 1 }), cfg).status, 'reject');
+  assert.equal(scoutIntake(goodStock(T0, { exchange: 'PNK' }), cfg).status, 'reject');
+  assert.equal(scoutIntake(goodStock(T0, { quoteType: 'ETF' }), cfg).status, 'reject');
 });
 
-test('pool accounts are not counted as whales', () => {
-  const report = parseRugReport({
-    knownAccounts: { AMMOWNER: { type: 'AMM' } },
-    topHolders: [{ owner: 'AMMOWNER', pct: 80 }, { owner: 'x', pct: 4 }, { owner: 'y', pct: 2 }],
-    markets: [{ pubkey: 'other', lp: { lpLockedPct: 0 } }, { pubkey: 'POOL', lp: { lpLockedPct: 100 } }],
-  }, 'POOL');
-  assert.equal(report.maxHolderPct, 4);
-  assert.equal(report.top10Pct, 6);
-  assert.equal(report.lpLockedPct, 100);
+test('screener quotes expose relative volume and dollar volume', () => {
+  const row = parseScreenerQuote({
+    symbol: 'abcd', shortName: 'Abcd', exchange: 'NMS', quoteType: 'EQUITY',
+    regularMarketPrice: 10, regularMarketVolume: 3_000_000, averageDailyVolume3Month: 1_000_000,
+    regularMarketChangePercent: 5.5, marketCap: 3_000_000_000, regularMarketDayHigh: 10.2,
+    regularMarketTime: 1_700_000_000, marketState: 'REGULAR',
+  });
+  assert.equal(row.symbol, 'ABCD');
+  assert.equal(row.relVol, 3);
+  assert.equal(row.liquidityUsd, 30_000_000);
+});
+
+test('Christmas weekday with a stale SPY print is treated as closed', () => {
+  const christmasMorning = Date.UTC(2026, 11, 25, 15, 0, 0);
+  const lastTrade = Date.UTC(2026, 11, 24, 21, 0, 0);
+  const session = sessionFromClock(christmasMorning, { lastTradeAt: lastTrade, marketState: 'CLOSED' });
+  assert.equal(session.open, false);
+  assert.equal(session.flatten, true);
+  assert.equal(session.label, '休市');
+});
+
+test('pre-market, after-hours, and a live overnight session stay open', () => {
+  const pre = sessionFromClock(Date.UTC(2026, 0, 15, 13, 0, 0), {
+    marketState: 'PRE', lastTradeAt: Date.UTC(2026, 0, 15, 12, 50, 0),
+  });
+  assert.equal(pre.open, true);
+  assert.equal(pre.flatten, false);
+  assert.equal(pre.label, '盤前');
+
+  const lateRegular = sessionFromClock(Date.UTC(2026, 0, 15, 20, 55, 0), {
+    marketState: 'REGULAR', lastTradeAt: Date.UTC(2026, 0, 15, 20, 54, 0),
+  });
+  assert.equal(lateRegular.open, true);
+  assert.equal(lateRegular.flatten, false);
+  assert.equal(lateRegular.label, '盤中');
+
+  const post = sessionFromClock(Date.UTC(2026, 0, 15, 22, 0, 0), {
+    marketState: 'POST', lastTradeAt: Date.UTC(2026, 0, 15, 21, 50, 0),
+  });
+  assert.equal(post.open, true);
+  assert.equal(post.flatten, false);
+  assert.equal(post.label, '盤後');
+
+  const overnight = sessionFromClock(Date.UTC(2026, 0, 14, 3, 0, 0), {
+    marketState: 'OVERNIGHT', lastTradeAt: Date.UTC(2026, 0, 14, 2, 50, 0),
+  });
+  assert.equal(overnight.open, true);
+  assert.equal(overnight.flatten, false);
+  assert.equal(overnight.label, '隔夜');
+});
+
+test('closed overnight windows stay closed even when the clock is in range', () => {
+  const fridayNight = sessionFromClock(Date.UTC(2026, 0, 17, 3, 0, 0), {
+    marketState: 'OVERNIGHT', lastTradeAt: Date.UTC(2026, 0, 17, 2, 50, 0),
+  });
+  assert.equal(fridayNight.open, false);
+  assert.equal(fridayNight.label, '休市');
+
+  const tuesdayNightClosed = sessionFromClock(Date.UTC(2026, 0, 14, 3, 0, 0), {
+    marketState: 'CLOSED', lastTradeAt: Date.UTC(2026, 0, 13, 21, 0, 0),
+  });
+  assert.equal(tuesdayNightClosed.open, false);
+
+  const christmasOvernight = sessionFromClock(Date.UTC(2026, 11, 25, 3, 0, 0), {
+    marketState: 'CLOSED', lastTradeAt: Date.UTC(2026, 11, 24, 22, 0, 0),
+  });
+  assert.equal(christmasOvernight.open, false);
+
+  const saturday = sessionFromClock(Date.UTC(2026, 0, 17, 16, 0, 0), { marketState: 'REGULAR' });
+  assert.equal(saturday.open, false);
+});
+
+test('extended and overnight quotes use the live session price', () => {
+  const pre = parseScreenerQuote({
+    symbol: 'abcd', exchange: 'NMS', marketState: 'PRE',
+    regularMarketPrice: 10, regularMarketChangePercent: 1, regularMarketTime: 100,
+    preMarketPrice: 10.4, preMarketChangePercent: 4.2, preMarketTime: 200,
+    regularMarketVolume: 3_000_000, averageDailyVolume3Month: 1_000_000,
+  });
+  assert.equal(pre.priceUsd, 10.4);
+  assert.equal(pre.changePct, 4.2);
+  assert.equal(pre.quoteTime, 200_000);
+
+  const post = parseQuote({
+    symbol: 'ABCD', marketState: 'POST',
+    regularMarketPrice: 10, regularMarketTime: 100,
+    postMarketPrice: 10.2, postMarketChangePercent: 2, postMarketTime: 300,
+    regularMarketVolume: 1_000_000,
+  });
+  assert.equal(post.priceUsd, 10.2);
+  assert.equal(post.quoteTime, 300_000);
+
+  const overnight = parseQuote({
+    symbol: 'ABCD', marketState: 'OVERNIGHT',
+    regularMarketPrice: 10, regularMarketTime: 100,
+    overnightMarketPrice: 10.1, overnightMarketChangePercent: 1.1, overnightMarketTime: 400,
+    regularMarketVolume: 1_000_000,
+  });
+  assert.equal(overnight.priceUsd, 10.1);
+  assert.equal(overnight.quoteTime, 400_000);
+
+  const chart = parseChartQuote({
+    meta: { symbol: 'ABCD', regularMarketPrice: 10, regularMarketTime: 100, regularMarketVolume: 1_000_000 },
+    timestamp: [100, 200],
+    indicators: { quote: [{ close: [10, 10.3] }] },
+  });
+  assert.equal(chart.priceUsd, 10.3);
+  assert.equal(chart.quoteTime, 200_000);
 });
 
 test('a buy fills at the quote after the decision, not the decision price', async () => {
   const h = harness();
   let s = await h.step();
   assert.equal(s.positions.length, 0);
-  assert.equal(s.order.decisionPrice, 1);
-  h.quote = quoteAt(1.05);
+  assert.equal(s.order.decisionPrice, 20);
+  h.quote = quoteAt(20.1);
   s = await h.step();
-  assert.ok(s.positions[0].entryPrice > 1.05);
+  assert.ok(s.positions[0].entryPrice > 20.1);
   assertBalanced(s);
 });
 
 test('a buy is cancelled when the price runs away before the fill', async () => {
   const h = harness();
   await h.step();
-  h.quote = quoteAt(1.3);
+  h.quote = quoteAt(21);
   const s = await h.step();
   assert.equal(s.positions.length, 0);
   assert.equal(s.order, null);
-  assert.equal(s.cash, 110);
+  assert.equal(s.cash, 10000);
 });
 
-test('no entry when the second source shows a drained pool', async () => {
-  const h = harness({ quote: quoteAt(1, 100) });
+test('no entry when dollar volume is too thin', async () => {
+  const h = harness({ quote: quoteAt(20, 1000) });
   const s = await h.step(6);
   assert.equal(s.positions.length, 0);
   assert.equal(s.trades.length, 0);
@@ -143,12 +233,12 @@ test('no entry when the second source shows a drained pool', async () => {
 test('stop loss fills at the worse next price', async () => {
   const h = harness();
   await h.open();
-  h.quote = quoteAt(0.8);
+  h.quote = quoteAt(19.4);
   await h.step();
-  h.quote = quoteAt(0.5);
+  h.quote = quoteAt(18.8);
   const s = await h.step();
   assert.equal(s.trades[0].kind, 'stop');
-  assert.ok(s.trades[0].pnlPct < -45, 'the gap past the stop must be charged');
+  assert.ok(s.trades[0].pnlPct < -5, 'the gap past the stop must be charged');
   assert.ok(s.lastLossAt > 0);
   assertBalanced(s);
 });
@@ -156,53 +246,59 @@ test('stop loss fills at the worse next price', async () => {
 test('take profit sells half, then the trailing stop closes the rest', async () => {
   const h = harness();
   await h.open();
-  h.quote = quoteAt(2);
+  h.quote = quoteAt(20.9);
   let s = await h.step(2);
   assert.equal(s.positions[0].tookProfit, true);
-  h.quote = quoteAt(3);
+  h.quote = quoteAt(21.4);
   await h.step();
-  h.quote = quoteAt(2.2);
+  h.quote = quoteAt(21.0);
   s = await h.step(2);
   assert.equal(s.trades[0].kind, 'trail');
   assert.ok(s.trades[0].pnlUsd > 0);
   assertBalanced(s);
 });
 
-test('a rug pull loses nearly everything, whatever the quoted price says', async () => {
+test('positions flatten when the session is closing', async () => {
   const h = harness();
   await h.open();
-  h.quote = { ...quoteAt(1.2, 0.5), baseReserve: 1e6 };
+  h.session = { open: false, flatten: true, label: '休市' };
   const s = await h.step(2);
-  assert.equal(s.trades[0].kind, 'drain');
-  assert.ok(s.trades[0].pnlPct < -95);
+  assert.equal(s.trades[0].kind, 'close');
   assertBalanced(s);
+});
+
+test('positions stay open when after-hours is still tradable', async () => {
+  const h = harness();
+  await h.open();
+  h.session = { open: true, flatten: false, label: '盤後' };
+  const s = await h.step(2);
+  assert.equal(s.positions.length, 1);
+  assert.equal(s.trades.length, 0);
 });
 
 test('a single bad tick does not trigger take profit', async () => {
   const h = harness();
   await h.open();
-  h.quote = quoteAt(500);
+  h.quote = quoteAt(80);
   await h.step();
-  h.quote = quoteAt(1);
+  h.quote = quoteAt(20);
   const s = await h.step(2);
   assert.equal(s.trades.length, 0);
   assert.equal(s.positions[0].tookProfit, false);
-  assert.ok(s.equity < 110);
 });
 
-test('an API outage never writes a position off, a vanished pair does', async () => {
+test('an API outage never writes a position off, a vanished quote uses the last price', async () => {
   const h = harness();
   await h.open();
   h.dexDown = true;
   let s = await h.step(90);
   assert.equal(s.positions.length, 1);
-  assert.equal(s.health.dex.ok, false);
+  assert.equal(s.health.yahoo.ok, false);
   h.dexDown = false;
   h.quote = null;
   s = await h.step(80);
   assert.equal(s.positions.length, 0);
   assert.equal(s.trades[0].kind, 'writeoff');
-  assert.ok(Math.abs(s.trades[0].pnlPct + 100) < 1e-9);
   assertBalanced(s);
 });
 
@@ -210,19 +306,19 @@ test('pausing blocks entries but keeps protecting open positions', async () => {
   const h = harness();
   await h.open();
   h.engine.pause();
-  h.quote = quoteAt(0.7);
+  h.quote = quoteAt(19.2);
   const s = await h.step(3);
   assert.equal(s.trades[0].kind, 'stop');
   assert.equal(h.engine.active, false);
 });
 
-test('the same token is never bought twice', async () => {
+test('the same stock is never bought twice on the same day', async () => {
   const h = harness();
   await h.open();
-  h.quote = quoteAt(0.7);
+  h.quote = quoteAt(19.2);
   await h.step(2);
-  h.quote = quoteAt(1);
-  const s = await h.step(120);
+  h.quote = quoteAt(20);
+  const s = await h.step(20);
   assert.equal(s.trades.length, 1);
   assert.equal(s.positions.length, 0);
 });
@@ -244,7 +340,7 @@ test('a hanging scan does not delay the stop loss', async () => {
   h.engine.market.newPools = () => new Promise(() => {});
   h.now += 60000;
   h.engine.scan();
-  h.quote = quoteAt(0.7);
+  h.quote = quoteAt(19.2);
   await h.engine.protect();
   await h.engine.protect();
   assert.equal(h.engine.state.trades[0].kind, 'stop');
@@ -255,7 +351,10 @@ test('an order placed while quotes are in flight waits for the next quote', asyn
   await h.open();
   h.engine.state.config.maxPositions = 2;
   const { quotes } = h.engine.market;
-  const order = { pool: 'P2', mint: 'M2', symbol: 'B', dex: 'pumpswap', sizeUsd: 20, decisionPrice: 1, quoteKey: '', at: h.now };
+  const order = {
+    pool: 'BBB', mint: 'BBB', symbol: 'BBB', dex: 'NMS',
+    sizeUsd: 2000, decisionPrice: 20, quoteKey: '', at: h.now,
+  };
   h.engine.market.quotes = async (pools) => {
     h.engine.state.order = order;
     return quotes(pools);
@@ -268,18 +367,18 @@ test('a repeated cached quote does not fill an order until the cache has expired
   const h = harness();
   await h.open();
   h.cached = true;
-  h.quote = quoteAt(0.8);
+  h.quote = quoteAt(19.4);
   let s = await h.step(3);
   assert.equal(s.trades.length, 0);
   assert.equal(s.positions[0].pending.kind, 'stop');
-  h.quote = quoteAt(0.6);
+  h.quote = quoteAt(18.8);
   s = await h.step();
-  assert.ok(s.trades[0].pnlPct < -38);
+  assert.ok(s.trades[0].pnlPct < -5);
 
   const quiet = harness();
   await quiet.open();
   quiet.cached = true;
-  quiet.quote = quoteAt(0.8);
+  quiet.quote = quoteAt(19.4);
   s = await quiet.step(6);
   assert.equal(s.trades.length, 1);
 });
@@ -287,32 +386,99 @@ test('a repeated cached quote does not fill an order until the cache has expired
 test('a pending buy is not replaced by a later candidate', async () => {
   const h = harness();
   h.engine.state.config.maxPositions = 3;
-  h.engine.market.newPools = async () => ['A', 'B'].map((id) => goodPool(h.now, { pool: id, mint: `M${id}`, symbol: id }));
+  h.engine.market.newPools = async () => ['AAA', 'BBB'].map((id) => goodStock(h.now, { pool: id, mint: id, symbol: id }));
   h.engine.market.pools = h.engine.market.newPools;
-  h.engine.market.quotes = async (pools) => pools.map((pool) => quoteAt(1, 40000 + (h.now - T0) / 1000, pool));
+  h.engine.market.quotes = async (pools) => pools.map((pool) => quoteAt(20, 40_000_000 + (h.now - T0), pool));
   let s = await h.step();
   const first = s.order.pool;
   assert.equal(s.log.filter((l) => l.text.startsWith('核准買入')).length, 1);
   s = await h.step();
   assert.deepEqual(s.positions.map((p) => p.pool), [first]);
   s = await h.step(10);
-  assert.deepEqual(s.positions.map((p) => p.pool).sort(), ['A', 'B']);
+  assert.deepEqual(s.positions.map((p) => p.pool).sort(), ['AAA', 'BBB']);
   assertBalanced(s);
 });
 
-test('a GeckoTerminal failure without a status backs off like a rate limit', async () => {
+test('a full book records a later passer as missed and does not buy it', async () => {
+  const h = harness();
+  await h.open();
+  h.engine.market.newPools = async () => [goodStock(h.now, { pool: 'TWO', mint: 'TWO', symbol: 'TWO' })];
+  h.engine.market.pools = async () => [
+    goodStock(h.now, h.pool),
+    goodStock(h.now, { pool: 'TWO', mint: 'TWO', symbol: 'TWO' }),
+  ];
+  h.engine.market.quotes = async (pools) => pools.map((pool) => quoteAt(20, 40_000_000 + (h.now - T0), pool));
+  const s = await h.step(8);
+  assert.equal(s.positions.length, 1);
+  assert.equal(s.positions[0].mint, 'TEST');
+  const missed = s.opportunities.find((o) => o.mint === 'TWO');
+  assert.ok(missed);
+  assert.equal(missed.outcome, 'missed');
+  assert.match(missed.missReason, /持倉已滿/);
+  assert.equal(s.order, null);
+});
+
+test('opportunity follow-up uses later quotes for high, low and fee-aware pnl', async () => {
+  const h = harness();
+  await h.open();
+  const first = h.engine.state.opportunities[0];
+  assert.equal(first.outcome, 'bought');
+  h.quote = quoteAt(22);
+  await h.step(2);
+  h.quote = quoteAt(19);
+  const s = await h.step(2);
+  const follow = s.opportunities[0].follow;
+  assert.ok(follow.highPrice >= 22);
+  assert.ok(follow.lowPrice <= 19);
+  assert.ok(follow.tokens > 0);
+  assert.ok(follow.pnlUsd < 0, 'selling after the drop must lose slippage and the price decline');
+});
+
+test('an old Solana save is discarded instead of mixed into US stock state', () => {
+  const legacy = {
+    version: 2,
+    config: DEFAULT_CONFIG,
+    running: true,
+    startedAt: T0,
+    cash: 88,
+    equity: 88,
+    positions: [],
+    trades: [{ symbol: 'OLD', pnlUsd: -2 }],
+    seen: ['abc'],
+  };
+  assert.equal(migrateState(legacy), null);
+  const engine = new Engine({ market: {}, saved: legacy, clock: () => T0 });
+  assert.equal(engine.state.version, STATE_VERSION);
+  assert.equal(engine.state.cash, DEFAULT_CONFIG.startingCashUsd);
+  assert.equal(engine.state.trades.length, 0);
+});
+
+test('a Yahoo failure without a status backs off like a rate limit', async () => {
   const h = harness();
   let calls = 0;
   const fail = async () => {
     calls += 1;
-    throw new SourceError('gecko', 0, 'TypeError');
+    throw new SourceError('yahoo', 0, 'TypeError');
   };
-  await h.engine.request('gecko', fail);
+  await h.engine.request('yahoo', fail);
   h.now += 20000;
-  await h.engine.request('gecko', fail);
+  await h.engine.request('yahoo', fail);
   assert.equal(calls, 1);
-  assert.match(h.engine.state.health.gecko.error, /請求過多/);
+  assert.match(h.engine.state.health.yahoo.error, /請求過多/);
   h.now += 11000;
-  await h.engine.request('gecko', fail);
+  await h.engine.request('yahoo', fail);
   assert.equal(calls, 2);
+});
+
+test('closed market does not open a new paper position', async () => {
+  const h = harness({ session: { open: false, flatten: true, label: '休市' } });
+  const s = await h.step(6);
+  assert.equal(s.positions.length, 0);
+  assert.equal(s.order, null);
+});
+
+test('an open overnight session can open a paper position', async () => {
+  const h = harness({ session: { open: true, flatten: false, label: '隔夜' } });
+  const s = await h.step(2);
+  assert.equal(s.positions.length, 1);
 });

@@ -1,13 +1,22 @@
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
-import { extname, join, normalize, sep } from 'node:path';
+import { dirname, extname, join, normalize, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { loadState, saveState } from './db.js';
 import { createRunner } from './engine/runner.js';
 
-const ROOT = fileURLToPath(new URL('.', import.meta.url));
-const PUBLIC = join(ROOT, 'public');
+const HERE = dirname(fileURLToPath(import.meta.url));
+
+function findRoot() {
+  for (const base of [HERE, process.cwd(), join(process.cwd(), 'paper-trader')]) {
+    if (existsSync(join(base, 'site', 'index.html')) && existsSync(join(base, 'engine', 'runner.js'))) return base;
+  }
+  return HERE;
+}
+
+const ROOT = findRoot();
+const SITE = join(ROOT, 'site');
 const ENGINE = join(ROOT, 'engine');
 const DATA_DIR = process.env.DATA_DIR || join(ROOT, 'data');
 const STATE_FILE = join(DATA_DIR, 'state.json');
@@ -58,7 +67,7 @@ async function readBody(req) {
 
 async function serveFile(pathname, res) {
   const engineRequest = pathname === '/engine' || pathname.startsWith('/engine/');
-  const root = engineRequest ? ENGINE : PUBLIC;
+  const root = engineRequest ? ENGINE : SITE;
   const relative = engineRequest
     ? pathname.slice('/engine/'.length)
     : (pathname === '/' ? 'index.html' : pathname.replace(/^\//, ''));

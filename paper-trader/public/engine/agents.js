@@ -10,7 +10,7 @@ export const AGENTS = [
   { id: 'rug', name: '流動', job: '確認成交金額夠大、賣得掉' },
   { id: 'whale', name: '追價', job: '避免已經暴漲或衝高回落' },
   { id: 'risk', name: '風控', job: '最後否決權與部位大小' },
-  { id: 'exit', name: '離場', job: '停損、停利、收盤前平倉' },
+  { id: 'exit', name: '離場', job: '停損、停利、沒有可交易時段時平倉' },
 ];
 
 export const MAX_CANDIDATE_AGE_MIN = 240;
@@ -87,7 +87,7 @@ export function exit(position, quote, cfg, now, session = {}) {
   const gainPct = (quote.priceUsd / position.entryPrice - 1) * 100;
   const heldMin = (now - position.openedAt) / 60000;
   if (session.flatten) {
-    return { fraction: 1, kind: 'close', reason: '接近收盤或已休市，平倉不留隔夜' };
+    return { fraction: 1, kind: 'close', reason: '已無開著的交易時段，平倉' };
   }
   if (gainPct <= -cfg.stopLossPct) {
     return { fraction: 1, kind: 'stop', reason: `觸發停損（${gainPct.toFixed(1)}%）` };

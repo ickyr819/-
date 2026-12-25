@@ -142,7 +142,7 @@ function renderPositions(s) {
   renderInto($('positions'), data, () => {
     if (!s.positions.length) {
       const text = s.order ? `已核准買入 ${s.order.symbol}，等待下一筆報價成交。`
-        : s.running ? '目前空手。休市時不會進場；開盤後要等漲幅與成交量同時達標。'
+        : s.running ? '目前空手。沒有可交易時段時不會進場；時段開著時要等漲幅與成交量同時達標。'
           : '按「開始」後，系統會掃描美股漲幅與成交量，通過所有關卡才會用虛擬資金買入。';
       return h('p', { class: 'empty' }, text);
     }
@@ -193,7 +193,7 @@ function renderWatch(s) {
     h('td', {}, h('span', { class: 'gates', role: 'img', 'aria-label': `通過 ${r.gates.filter((g) => g === 'pass').length} 關，共 5 關` },
       r.gates.map((g, i) => h('i', { class: g, title: AGENT_NAMES[FUNNEL[i]] })))),
     h('td', { class: 'wrap muted' }, r.stuck)))
-    : h('tr', {}, h('td', { colspan: 6, class: 'wrap' }, h('p', { class: 'empty' }, s.running ? '正在等第一批符合條件的股票。休市時名單會是空的。' : '開始後會列出值得觀察的美股。')))));
+    : h('tr', {}, h('td', { colspan: 6, class: 'wrap' }, h('p', { class: 'empty' }, s.running ? '正在等第一批符合條件的股票。沒有可交易時段時名單會是空的。' : '開始後會列出值得觀察的美股。')))));
 }
 
 function outcomeLabel(outcome) {

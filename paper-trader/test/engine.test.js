@@ -4,7 +4,7 @@ import { hype, rug, scoutIntake, whale } from '../public/engine/agents.js';
 import { simulateBuy, simulateSell } from '../public/engine/amm.js';
 import { DEFAULT_CONFIG, sanitizeConfig } from '../public/engine/config.js';
 import { Engine, migrateState, STATE_VERSION } from '../public/engine/engine.js';
-import { parseScreenerQuote, sessionFromClock, SourceError } from '../public/engine/market.js';
+import { parseChartQuote, parseQuote, parseScreenerQuote, sessionFromClock, SourceError } from '../public/engine/market.js';
 
 const T0 = Date.UTC(2026, 0, 15, 15, 0, 0); // 10:00 America/New_York
 const cfg = DEFAULT_CONFIG;
@@ -107,9 +107,99 @@ test('screener quotes expose relative volume and dollar volume', () => {
 test('Christmas weekday with a stale SPY print is treated as closed', () => {
   const christmasMorning = Date.UTC(2026, 11, 25, 15, 0, 0);
   const lastTrade = Date.UTC(2026, 11, 24, 21, 0, 0);
-  const session = sessionFromClock(christmasMorning, { lastTradeAt: lastTrade });
+  const session = sessionFromClock(christmasMorning, { lastTradeAt: lastTrade, marketState: 'CLOSED' });
   assert.equal(session.open, false);
   assert.equal(session.flatten, true);
+  assert.equal(session.label, '休市');
+});
+
+test('pre-market, after-hours, and a live overnight session stay open', () => {
+  const pre = sessionFromClock(Date.UTC(2026, 0, 15, 13, 0, 0), {
+    marketState: 'PRE', lastTradeAt: Date.UTC(2026, 0, 15, 12, 50, 0),
+  });
+  assert.equal(pre.open, true);
+  assert.equal(pre.flatten, false);
+  assert.equal(pre.label, '盤前');
+
+  const lateRegular = sessionFromClock(Date.UTC(2026, 0, 15, 20, 55, 0), {
+    marketState: 'REGULAR', lastTradeAt: Date.UTC(2026, 0, 15, 20, 54, 0),
+  });
+  assert.equal(lateRegular.open, true);
+  assert.equal(lateRegular.flatten, false);
+  assert.equal(lateRegular.label, '盤中');
+
+  const post = sessionFromClock(Date.UTC(2026, 0, 15, 22, 0, 0), {
+    marketState: 'POST', lastTradeAt: Date.UTC(2026, 0, 15, 21, 50, 0),
+  });
+  assert.equal(post.open, true);
+  assert.equal(post.flatten, false);
+  assert.equal(post.label, '盤後');
+
+  const overnight = sessionFromClock(Date.UTC(2026, 0, 14, 3, 0, 0), {
+    marketState: 'OVERNIGHT', lastTradeAt: Date.UTC(2026, 0, 14, 2, 50, 0),
+  });
+  assert.equal(overnight.open, true);
+  assert.equal(overnight.flatten, false);
+  assert.equal(overnight.label, '隔夜');
+});
+
+test('closed overnight windows stay closed even when the clock is in range', () => {
+  const fridayNight = sessionFromClock(Date.UTC(2026, 0, 17, 3, 0, 0), {
+    marketState: 'OVERNIGHT', lastTradeAt: Date.UTC(2026, 0, 17, 2, 50, 0),
+  });
+  assert.equal(fridayNight.open, false);
+  assert.equal(fridayNight.label, '休市');
+
+  const tuesdayNightClosed = sessionFromClock(Date.UTC(2026, 0, 14, 3, 0, 0), {
+    marketState: 'CLOSED', lastTradeAt: Date.UTC(2026, 0, 13, 21, 0, 0),
+  });
+  assert.equal(tuesdayNightClosed.open, false);
+
+  const christmasOvernight = sessionFromClock(Date.UTC(2026, 11, 25, 3, 0, 0), {
+    marketState: 'CLOSED', lastTradeAt: Date.UTC(2026, 11, 24, 22, 0, 0),
+  });
+  assert.equal(christmasOvernight.open, false);
+
+  const saturday = sessionFromClock(Date.UTC(2026, 0, 17, 16, 0, 0), { marketState: 'REGULAR' });
+  assert.equal(saturday.open, false);
+});
+
+test('extended and overnight quotes use the live session price', () => {
+  const pre = parseScreenerQuote({
+    symbol: 'abcd', exchange: 'NMS', marketState: 'PRE',
+    regularMarketPrice: 10, regularMarketChangePercent: 1, regularMarketTime: 100,
+    preMarketPrice: 10.4, preMarketChangePercent: 4.2, preMarketTime: 200,
+    regularMarketVolume: 3_000_000, averageDailyVolume3Month: 1_000_000,
+  });
+  assert.equal(pre.priceUsd, 10.4);
+  assert.equal(pre.changePct, 4.2);
+  assert.equal(pre.quoteTime, 200_000);
+
+  const post = parseQuote({
+    symbol: 'ABCD', marketState: 'POST',
+    regularMarketPrice: 10, regularMarketTime: 100,
+    postMarketPrice: 10.2, postMarketChangePercent: 2, postMarketTime: 300,
+    regularMarketVolume: 1_000_000,
+  });
+  assert.equal(post.priceUsd, 10.2);
+  assert.equal(post.quoteTime, 300_000);
+
+  const overnight = parseQuote({
+    symbol: 'ABCD', marketState: 'OVERNIGHT',
+    regularMarketPrice: 10, regularMarketTime: 100,
+    overnightMarketPrice: 10.1, overnightMarketChangePercent: 1.1, overnightMarketTime: 400,
+    regularMarketVolume: 1_000_000,
+  });
+  assert.equal(overnight.priceUsd, 10.1);
+  assert.equal(overnight.quoteTime, 400_000);
+
+  const chart = parseChartQuote({
+    meta: { symbol: 'ABCD', regularMarketPrice: 10, regularMarketTime: 100, regularMarketVolume: 1_000_000 },
+    timestamp: [100, 200],
+    indicators: { quote: [{ close: [10, 10.3] }] },
+  });
+  assert.equal(chart.priceUsd, 10.3);
+  assert.equal(chart.quoteTime, 200_000);
 });
 
 test('a buy fills at the quote after the decision, not the decision price', async () => {
@@ -175,6 +265,15 @@ test('positions flatten when the session is closing', async () => {
   const s = await h.step(2);
   assert.equal(s.trades[0].kind, 'close');
   assertBalanced(s);
+});
+
+test('positions stay open when after-hours is still tradable', async () => {
+  const h = harness();
+  await h.open();
+  h.session = { open: true, flatten: false, label: '盤後' };
+  const s = await h.step(2);
+  assert.equal(s.positions.length, 1);
+  assert.equal(s.trades.length, 0);
 });
 
 test('a single bad tick does not trigger take profit', async () => {
@@ -376,4 +475,10 @@ test('closed market does not open a new paper position', async () => {
   const s = await h.step(6);
   assert.equal(s.positions.length, 0);
   assert.equal(s.order, null);
+});
+
+test('an open overnight session can open a paper position', async () => {
+  const h = harness({ session: { open: true, flatten: false, label: '隔夜' } });
+  const s = await h.step(2);
+  assert.equal(s.positions.length, 1);
 });

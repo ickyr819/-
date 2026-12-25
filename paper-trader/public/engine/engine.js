@@ -183,7 +183,7 @@ export class Engine {
     const now = this.clock();
     const session = await this.refreshSession();
     if (!session?.open) {
-      this.note('scout', `美股${session?.label ?? '休市'}，等待開盤後再掃描`);
+      this.note('scout', `美股${session?.label ?? '休市'}，等待下一個可交易時段再掃描`);
       return;
     }
     if (now - s.lastDiscoverAt >= DISCOVER_MS) {
